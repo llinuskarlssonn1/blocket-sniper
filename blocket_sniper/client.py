@@ -34,6 +34,8 @@ class BlocketIngestor:
             impersonate=self.client_config.impersonate_profile
         )
         self.headers = dict(self.client_config.headers)
+        self.last_page_error: bool = False
+        self.last_fetch_complete: bool = True
 
     def fetch_search_page(
         self,
@@ -67,6 +69,7 @@ class BlocketIngestor:
             params["q"] = selected_query
 
         max_retries = retries if retries is not None else self.search_config.retries
+        self.last_page_error = False
 
         for attempt in range(1, max_retries + 1):
             try:
@@ -94,6 +97,7 @@ class BlocketIngestor:
                     time.sleep(backoff)
                 elif response.status_code == 403:
                     logger.error("403 Forbidden: WAF blocked connection.")
+                    self.last_page_error = True
                     return [], 0, 1
                 else:
                     logger.warning(
@@ -107,6 +111,7 @@ class BlocketIngestor:
                 logger.error("Network fault during search: %s", e)
                 time.sleep(1)
 
+        self.last_page_error = True
         return [], 0, 1
 
     def fetch_all_search_pages(
@@ -125,6 +130,7 @@ class BlocketIngestor:
         )
         all_docs: List[Dict[str, Any]] = []
         page = 1
+        self.last_fetch_complete = True
 
         while page <= target_max_pages:
             logger.info("Fetching search results page %d of %d...", page, target_max_pages)
@@ -135,6 +141,10 @@ class BlocketIngestor:
                 query=query,
                 page=page,
             )
+
+            if self.last_page_error:
+                self.last_fetch_complete = False
+                break
 
             if not docs:
                 break

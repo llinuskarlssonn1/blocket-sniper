@@ -1,15 +1,16 @@
 """
 Storage, price tracking, deduplication, and market analytics backed by SQLite.
-Tracks active listings, detects price adjustments, records sold/expired items,
-enforces TTL data retention, and computes historical market statistics.
+Tracks active listings, enforces TTL expiration, detects sold items with 2-cycle
+miss protection, and computes sold-only historical market statistics.
 """
 
-from datetime import datetime
+import json
 import logging
 import sqlite3
 import statistics
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
+from blocket_sniper.filters import DeterministicFilter
 from blocket_sniper.models import Listing
 
 logger = logging.getLogger("BlocketSniper.Storage")
@@ -27,9 +28,14 @@ class StorageManager:
         self._init_db()
 
     def _init_db(self) -> None:
-        """Create database tables and indices if they do not exist."""
+        """Configure SQLite PRAGMAs (WAL mode) and create/migrate tables and indices."""
+        # Enable WAL mode and relaxed sync to minimize SD-card write wear on Raspberry Pi
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+
         with self.conn:
-            # Main listings table tracking state, prices, and evaluation results
+            # Main listings table tracking state, prices, missed cycles, and evaluation results
             self.conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS listings (
@@ -43,18 +49,30 @@ class StorageManager:
                     current_price INTEGER,
                     last_known_price INTEGER,
                     status TEXT DEFAULT 'active',
+                    missed_cycles INTEGER NOT NULL DEFAULT 0,
                     first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     sold_or_expired_at TIMESTAMP,
                     url TEXT,
                     description TEXT,
-                    passed_filter INTEGER DEFAULT 0,
+                    passed_filter INTEGER DEFAULT NULL,
                     is_deal INTEGER DEFAULT NULL,
                     ai_evaluation TEXT,
                     notified_discord INTEGER DEFAULT 0
                 )
                 """
             )
+
+            # Safe schema migration for existing DBs created before missed_cycles existed
+            existing_cols = {
+                row["name"]
+                for row in self.conn.execute("PRAGMA table_info(listings)").fetchall()
+            }
+            if "missed_cycles" not in existing_cols:
+                self.conn.execute(
+                    "ALTER TABLE listings ADD COLUMN missed_cycles INTEGER NOT NULL DEFAULT 0"
+                )
+                logger.info("Migrated listings table: added missed_cycles column.")
 
             # Price change history log
             self.conn.execute(
@@ -84,8 +102,39 @@ class StorageManager:
                 "CREATE INDEX IF NOT EXISTS idx_listings_last_seen ON listings(last_seen)"
             )
             self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_listings_first_seen ON listings(first_seen)"
+            )
+            self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_listings_notified ON listings(notified_discord)"
             )
+
+    def expire_old_listings(self, ttl_days: int = 30) -> int:
+        """
+        Transition active listings that have reached >= ttl_days without selling
+        to status='expired' (preserving the row so re-appearing ads aren't treated as new).
+        Must run before sold detection in every cycle.
+        """
+        with self.conn:
+            cursor = self.conn.execute(
+                """
+                UPDATE listings
+                SET status = 'expired',
+                    sold_or_expired_at = CURRENT_TIMESTAMP,
+                    missed_cycles = 0
+                WHERE status = 'active'
+                  AND first_seen <= datetime('now', '-' || ? || ' days')
+                """,
+                (ttl_days,),
+            )
+            expired_count = cursor.rowcount
+
+        if expired_count > 0:
+            logger.info(
+                "TTL Expiration: Marked %d active listing(s) >= %d days old as expired.",
+                expired_count,
+                ttl_days,
+            )
+        return expired_count
 
     def sync_active_listings(
         self,
@@ -93,13 +142,17 @@ class StorageManager:
     ) -> Dict[str, List[Dict[str, Any]]]:
         """
         Synchronize a batch of currently active listings fetched from Blocket:
-        - If new: insert into DB with status='active' and initial price.
-        - If existing: update last_seen and check for price changes.
-        Returns a dict summarizing: 'new', 'price_changed', 'unchanged'.
+        - New: insert into DB with status='active', missed_cycles=0, and initial price.
+        - Price changed: update current_price and last_known_price, record price_history.
+          If a previously expired ad changes price, reactivate it with a fresh TTL window.
+          If price dropped (new_price < old_price), reset notification state for re-evaluation.
+        - Unchanged: update last_seen and reset missed_cycles=0.
+          Expired ads with unchanged price remain 'expired' so stale ads stay out of sold stats.
         """
         results: Dict[str, List[Dict[str, Any]]] = {
             "new": [],
             "price_changed": [],
+            "price_dropped": [],
             "unchanged": [],
         }
 
@@ -107,7 +160,8 @@ class StorageManager:
             for item in active_listings:
                 cursor = self.conn.execute(
                     """
-                    SELECT ad_id, current_price, last_known_price, status, description, passed_filter
+                    SELECT ad_id, current_price, last_known_price, status,
+                           description, passed_filter, is_deal, notified_discord
                     FROM listings WHERE ad_id = ?
                     """,
                     (item.id,),
@@ -115,15 +169,19 @@ class StorageManager:
                 row = cursor.fetchone()
 
                 if row is None:
-                    # Brand new listing
+                    passed_val = (
+                        None
+                        if item.passed_filter is None
+                        else (1 if item.passed_filter else 0)
+                    )
                     self.conn.execute(
                         """
                         INSERT INTO listings (
                             ad_id, heading, location, model, memory, phone_key,
                             initial_price, current_price, last_known_price,
-                            status, first_seen, last_seen, url, description,
-                            passed_filter
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?, ?, ?)
+                            status, missed_cycles, first_seen, last_seen, url,
+                            description, passed_filter
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?, ?, ?)
                         """,
                         (
                             item.id,
@@ -137,10 +195,9 @@ class StorageManager:
                             item.price,
                             item.url,
                             item.description,
-                            1 if item.passed_filter else 0,
+                            passed_val,
                         ),
                     )
-                    # Initial entry in price history
                     if item.price is not None:
                         self.conn.execute(
                             """
@@ -157,27 +214,60 @@ class StorageManager:
                     })
 
                 else:
-                    # Attach cached description if not already loaded on item
+                    # Hydrate cached DB details onto the in-memory Listing
                     if row["description"] and not item.description:
                         item.description = row["description"]
+                    if row["passed_filter"] is not None:
                         item.passed_filter = bool(row["passed_filter"])
+                    if row["is_deal"] is not None:
+                        item.is_deal = bool(row["is_deal"])
+                    item.notified_discord = bool(row["notified_discord"])
 
                     old_price = row["current_price"]
                     new_price = item.price
+                    was_expired = row["status"] == "expired"
 
                     if new_price is not None and old_price is not None and new_price != old_price:
-                        # Price changed!
-                        self.conn.execute(
-                            """
-                            UPDATE listings
-                            SET current_price = ?,
-                                last_known_price = ?,
-                                status = 'active',
-                                last_seen = CURRENT_TIMESTAMP
-                            WHERE ad_id = ?
-                            """,
-                            (new_price, new_price, item.id),
-                        )
+                        is_drop = new_price < old_price
+                        # Reactivate on price change (even if previously expired, give a fresh TTL window)
+                        if was_expired:
+                            self.conn.execute(
+                                """
+                                UPDATE listings
+                                SET current_price = ?,
+                                    last_known_price = ?,
+                                    status = 'active',
+                                    missed_cycles = 0,
+                                    first_seen = CURRENT_TIMESTAMP,
+                                    last_seen = CURRENT_TIMESTAMP,
+                                    sold_or_expired_at = NULL,
+                                    is_deal = CASE WHEN ? THEN NULL ELSE is_deal END,
+                                    notified_discord = CASE WHEN ? THEN 0 ELSE notified_discord END
+                                WHERE ad_id = ?
+                                """,
+                                (new_price, new_price, 1 if is_drop else 0, 1 if is_drop else 0, item.id),
+                            )
+                        else:
+                            self.conn.execute(
+                                """
+                                UPDATE listings
+                                SET current_price = ?,
+                                    last_known_price = ?,
+                                    status = 'active',
+                                    missed_cycles = 0,
+                                    last_seen = CURRENT_TIMESTAMP,
+                                    sold_or_expired_at = NULL,
+                                    is_deal = CASE WHEN ? THEN NULL ELSE is_deal END,
+                                    notified_discord = CASE WHEN ? THEN 0 ELSE notified_discord END
+                                WHERE ad_id = ?
+                                """,
+                                (new_price, new_price, 1 if is_drop else 0, 1 if is_drop else 0, item.id),
+                            )
+
+                        if is_drop:
+                            item.is_deal = None
+                            item.notified_discord = False
+
                         self.conn.execute(
                             """
                             INSERT INTO price_history (ad_id, old_price, new_price)
@@ -185,24 +275,67 @@ class StorageManager:
                             """,
                             (item.id, old_price, new_price),
                         )
-                        results["price_changed"].append({
+
+                        change_info = {
                             "id": item.id,
                             "heading": item.heading,
                             "old_price": old_price,
                             "new_price": new_price,
                             "phone_key": item.phone_key,
-                        })
-                    else:
-                        # Price unchanged, update last_seen timestamp and re-activate if previously marked sold
+                        }
+                        results["price_changed"].append(change_info)
+                        if is_drop:
+                            results["price_dropped"].append(change_info)
+
+                    elif new_price is not None and old_price is None:
+                        # Backfill missing price without inventing a price drop
+                        new_status = "expired" if was_expired else "active"
                         self.conn.execute(
                             """
                             UPDATE listings
-                            SET last_seen = CURRENT_TIMESTAMP,
-                                status = 'active'
+                            SET current_price = ?,
+                                last_known_price = ?,
+                                status = ?,
+                                missed_cycles = 0,
+                                last_seen = CURRENT_TIMESTAMP
                             WHERE ad_id = ?
                             """,
-                            (item.id,),
+                            (new_price, new_price, new_status, item.id),
                         )
+                        item.status = new_status
+                        results["unchanged"].append({
+                            "id": item.id,
+                            "heading": item.heading,
+                            "price": new_price,
+                        })
+
+                    else:
+                        # Price unchanged: keep expired ads expired; otherwise active and reset missed_cycles
+                        if was_expired:
+                            self.conn.execute(
+                                """
+                                UPDATE listings
+                                SET last_seen = CURRENT_TIMESTAMP,
+                                    missed_cycles = 0
+                                WHERE ad_id = ?
+                                """,
+                                (item.id,),
+                            )
+                            item.status = "expired"
+                        else:
+                            self.conn.execute(
+                                """
+                                UPDATE listings
+                                SET last_seen = CURRENT_TIMESTAMP,
+                                    status = 'active',
+                                    sold_or_expired_at = NULL,
+                                    missed_cycles = 0
+                                WHERE ad_id = ?
+                                """,
+                                (item.id,),
+                            )
+                            item.status = "active"
+
                         results["unchanged"].append({
                             "id": item.id,
                             "heading": item.heading,
@@ -215,54 +348,82 @@ class StorageManager:
         self,
         current_active_ids: Set[str],
         model_name: Optional[str] = None,
+        miss_threshold: int = 2,
+        min_fetch_ratio: float = 0.3,
     ) -> List[Dict[str, Any]]:
         """
-        Identify ads in the database previously marked 'active' that no longer appear
-        in today's active API fetch. Marks them as 'sold_or_expired' and records the time.
+        Increment missed_cycles for active DB listings missing from the current fetch.
+        Only transitions an ad to status='sold' (using last_known_price) once
+        missed_cycles >= miss_threshold (default 2).
+        Includes a sanity guard against empty or suspiciously incomplete scrapes.
         """
-        sold_or_expired: List[Dict[str, Any]] = []
+        if not current_active_ids:
+            logger.warning("Sanity guard: current_active_ids is empty; skipping sold detection.")
+            return []
 
-        query = "SELECT ad_id, heading, last_known_price, phone_key FROM listings WHERE status = 'active'"
+        query = (
+            "SELECT ad_id, heading, last_known_price, phone_key, missed_cycles "
+            "FROM listings WHERE status = 'active'"
+        )
         params: List[Any] = []
 
         if model_name:
             query += " AND (model = ? OR phone_key LIKE ?)"
             params.extend([model_name, f"%{model_name}%"])
 
-        cursor = self.conn.execute(query, params)
-        active_in_db = cursor.fetchall()
+        active_in_db = self.conn.execute(query, params).fetchall()
+        if not active_in_db:
+            return []
+
+        # Sanity guard: if a healthy DB suddenly sees <30% of its active ads, assume broken/truncated scrape
+        if len(active_in_db) >= 10 and len(current_active_ids) < len(active_in_db) * min_fetch_ratio:
+            logger.warning(
+                "Sanity guard: fetched %d active IDs vs %d active in DB (< %.0f%%); skipping sold detection.",
+                len(current_active_ids),
+                len(active_in_db),
+                min_fetch_ratio * 100,
+            )
+            return []
 
         disappeared = [row for row in active_in_db if row["ad_id"] not in current_active_ids]
+        sold_listings: List[Dict[str, Any]] = []
 
         if disappeared:
             with self.conn:
                 for row in disappeared:
-                    self.conn.execute(
-                        """
-                        UPDATE listings
-                        SET status = 'sold_or_expired',
-                            sold_or_expired_at = CURRENT_TIMESTAMP
-                        WHERE ad_id = ?
-                        """,
-                        (row["ad_id"],),
-                    )
-                    sold_or_expired.append({
-                        "id": row["ad_id"],
-                        "heading": row["heading"],
-                        "last_known_price": row["last_known_price"],
-                        "phone_key": row["phone_key"],
-                    })
+                    new_misses = (row["missed_cycles"] or 0) + 1
+                    if new_misses >= miss_threshold:
+                        self.conn.execute(
+                            """
+                            UPDATE listings
+                            SET status = 'sold',
+                                sold_or_expired_at = CURRENT_TIMESTAMP,
+                                missed_cycles = ?
+                            WHERE ad_id = ?
+                            """,
+                            (new_misses, row["ad_id"]),
+                        )
+                        sold_listings.append({
+                            "id": row["ad_id"],
+                            "heading": row["heading"],
+                            "last_known_price": row["last_known_price"],
+                            "phone_key": row["phone_key"],
+                            "missed_cycles": new_misses,
+                        })
+                    else:
+                        self.conn.execute(
+                            "UPDATE listings SET missed_cycles = ? WHERE ad_id = ?",
+                            (new_misses, row["ad_id"]),
+                        )
 
-        return sold_or_expired
+        return sold_listings
 
     def cleanup_ttl(self, ttl_days: int) -> int:
         """
-        Delete listings older than ttl_days based on last_seen date.
-        Prevents database from growing unbounded.
-        Returns the number of deleted records.
+        Hard-delete listings whose last_seen is older than ttl_days.
+        Used by the explicit `cleanup` CLI command to reclaim disk space.
         """
         with self.conn:
-            # Delete old records
             cursor = self.conn.execute(
                 """
                 DELETE FROM listings
@@ -272,7 +433,6 @@ class StorageManager:
             )
             deleted_count = cursor.rowcount
 
-            # Clean orphaned price history
             self.conn.execute(
                 """
                 DELETE FROM price_history
@@ -284,44 +444,69 @@ class StorageManager:
             logger.info("TTL Cleanup: Purged %d listings older than %d days.", deleted_count, ttl_days)
         return deleted_count
 
+    @staticmethod
+    def _filter_valid_sold_prices(
+        rows: Iterable[sqlite3.Row],
+        min_price: int,
+    ) -> List[int]:
+        """Keep sold prices that meet min_price and deterministic title/summary quality checks."""
+        valid: List[int] = []
+        for row in rows:
+            price = row["last_known_price"]
+            heading = row["heading"]
+            if price is None or price < min_price:
+                continue
+            if not DeterministicFilter.passes_summary_check(heading, price, min_price=min_price):
+                continue
+            valid.append(int(price))
+        return valid
+
     def get_historical_median_price(
         self,
         phone_key: str,
         fallback_model: Optional[str] = None,
         min_price: int = 1500,
+        min_samples: int = 5,
     ) -> Optional[float]:
         """
-        Calculate historical median price for a specific phone key (e.g. 'iPhone 13 128GB').
-        If sample size is under 3, falls back to the broader model (e.g. 'iPhone 13').
+        Calculate historical median price strictly from sold listings (status = 'sold').
+        Excludes defective/junk ads (below min_price, failed deterministic filter, or
+        failing summary checks). Requires at least `min_samples` sold listings for
+        `phone_key`, falling back to `fallback_model` if needed, or None if insufficient.
         """
-        # 1. Try exact phone_key match
-        cursor = self.conn.execute(
+        # 1. Try exact phone_key match (sold only, not failed filter)
+        rows = self.conn.execute(
             """
-            SELECT last_known_price FROM listings
-            WHERE phone_key = ? AND last_known_price >= ?
+            SELECT heading, last_known_price FROM listings
+            WHERE status = 'sold'
+              AND phone_key = ?
+              AND last_known_price >= ?
+              AND (passed_filter IS NULL OR passed_filter = 1)
             """,
             (phone_key, min_price),
-        )
-        prices = [row[0] for row in cursor.fetchall() if row[0] is not None]
+        ).fetchall()
+        prices = self._filter_valid_sold_prices(rows, min_price)
 
-        if len(prices) >= 3:
+        if len(prices) >= min_samples:
             return float(statistics.median(prices))
 
-        # 2. Try fallback to model if phone_key had fewer than 3 samples
+        # 2. Fallback to broader model_name sold median if phone_key lacked enough samples
         if fallback_model:
-            cursor = self.conn.execute(
+            fallback_rows = self.conn.execute(
                 """
-                SELECT last_known_price FROM listings
-                WHERE (model = ? OR phone_key LIKE ?) AND last_known_price >= ?
+                SELECT heading, last_known_price FROM listings
+                WHERE status = 'sold'
+                  AND (model = ? OR phone_key LIKE ?)
+                  AND last_known_price >= ?
+                  AND (passed_filter IS NULL OR passed_filter = 1)
                 """,
                 (fallback_model, f"%{fallback_model}%", min_price),
-            )
-            fallback_prices = [row[0] for row in cursor.fetchall() if row[0] is not None]
-            if fallback_prices:
+            ).fetchall()
+            fallback_prices = self._filter_valid_sold_prices(fallback_rows, min_price)
+            if len(fallback_prices) >= min_samples:
                 return float(statistics.median(fallback_prices))
 
-        # Return whatever we have if available, else None
-        return float(statistics.median(prices)) if prices else None
+        return None
 
     def get_market_statistics(
         self,
@@ -329,11 +514,11 @@ class StorageManager:
         min_price: int = 1500,
     ) -> Dict[str, Any]:
         """
-        Retrieve market summary statistics: total seen, active count, sold count,
-        min price, median price, max price, and price drop count.
+        Retrieve market summary statistics: counts by lifecycle state and
+        sold-only historical median/min/max prices (excluding defective/expired/active ads).
         """
-        where_clauses = ["last_known_price >= ?"]
-        params: List[Any] = [min_price]
+        where_clauses = ["1=1"]
+        params: List[Any] = []
 
         if model_or_key:
             where_clauses.append("(phone_key LIKE ? OR model LIKE ?)")
@@ -341,37 +526,56 @@ class StorageManager:
 
         where_sql = " AND ".join(where_clauses)
 
-        cursor = self.conn.execute(
+        counts = self.conn.execute(
             f"""
             SELECT
                 COUNT(*) as total_ads,
                 SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) as active_count,
-                SUM(CASE WHEN status = 'sold_or_expired' THEN 1 ELSE 0 END) as sold_count
+                SUM(CASE WHEN status = 'sold' THEN 1 ELSE 0 END) as sold_count,
+                SUM(CASE WHEN status = 'expired' THEN 1 ELSE 0 END) as expired_count
             FROM listings
             WHERE {where_sql}
             """,
             params,
-        )
-        counts = cursor.fetchone()
+        ).fetchone()
 
-        cursor = self.conn.execute(
-            f"SELECT last_known_price FROM listings WHERE {where_sql} AND last_known_price IS NOT NULL",
-            params,
-        )
-        prices = [row[0] for row in cursor.fetchall()]
+        # Price baseline metrics strictly from clean sold listings
+        sold_rows = self.conn.execute(
+            f"""
+            SELECT heading, last_known_price FROM listings
+            WHERE {where_sql}
+              AND status = 'sold'
+              AND last_known_price >= ?
+              AND (passed_filter IS NULL OR passed_filter = 1)
+            """,
+            [*params, min_price],
+        ).fetchall()
+        prices = self._filter_valid_sold_prices(sold_rows, min_price)
 
-        cursor = self.conn.execute(
-            """
-            SELECT COUNT(*) FROM price_history
-            WHERE old_price > new_price
-            """
-        )
-        price_drops = cursor.fetchone()[0]
+        if model_or_key:
+            price_drops = self.conn.execute(
+                """
+                SELECT COUNT(*) FROM price_history ph
+                JOIN listings l ON ph.ad_id = l.ad_id
+                WHERE ph.old_price > ph.new_price
+                  AND (l.phone_key LIKE ? OR l.model LIKE ?)
+                """,
+                (f"%{model_or_key}%", f"%{model_or_key}%"),
+            ).fetchone()[0]
+        else:
+            price_drops = self.conn.execute(
+                "SELECT COUNT(*) FROM price_history WHERE old_price > new_price"
+            ).fetchone()[0]
+
+        sold_count = counts["sold_count"] or 0
+        expired_count = counts["expired_count"] or 0
 
         return {
             "total_tracked": counts["total_ads"] or 0,
             "active": counts["active_count"] or 0,
-            "sold_or_expired": counts["sold_count"] or 0,
+            "sold": sold_count,
+            "expired": expired_count,
+            "sold_or_expired": sold_count + expired_count,
             "price_drops_recorded": price_drops or 0,
             "median_price": float(statistics.median(prices)) if prices else None,
             "min_price": min(prices) if prices else None,
@@ -389,6 +593,14 @@ class StorageManager:
                 WHERE ad_id = ?
                 """,
                 (description, 1 if passed_filter else 0, ad_id),
+            )
+
+    def mark_filter_failed(self, ad_id: str) -> None:
+        """Mark an ad as failing deterministic filtering without overwriting description."""
+        with self.conn:
+            self.conn.execute(
+                "UPDATE listings SET passed_filter = 0 WHERE ad_id = ?",
+                (ad_id,),
             )
 
     def record_ai_result(
@@ -410,7 +622,7 @@ class StorageManager:
 
     def get_unnotified_deals(self) -> List[Listing]:
         """
-        Fetch all verified deals that have not yet been successfully delivered to Discord.
+        Fetch all active verified deals that have not yet been successfully delivered to Discord.
         Enables robust retries on the next cycle if Discord API previously failed.
         """
         cursor = self.conn.execute(
@@ -418,11 +630,21 @@ class StorageManager:
             SELECT ad_id, heading, current_price, location, url, description,
                    memory, model, phone_key, is_deal, ai_evaluation
             FROM listings
-            WHERE is_deal = 1 AND notified_discord = 0
+            WHERE is_deal = 1 AND notified_discord = 0 AND status = 'active'
             """
         )
         deals: List[Listing] = []
         for row in cursor.fetchall():
+            ai_reason = None
+            deal_score = None
+            if row["ai_evaluation"]:
+                try:
+                    ai_data = json.loads(row["ai_evaluation"])
+                    ai_reason = ai_data.get("reason")
+                    deal_score = ai_data.get("deal_score")
+                except (ValueError, TypeError):
+                    pass
+
             listing = Listing(
                 id=row["ad_id"],
                 heading=row["heading"],
@@ -435,6 +657,8 @@ class StorageManager:
                 phone_key=row["phone_key"],
                 passed_filter=True,
                 is_deal=True,
+                ai_reason=ai_reason,
+                deal_score=deal_score,
             )
             deals.append(listing)
         return deals
@@ -481,7 +705,7 @@ class StorageManager:
                         price=ad.get("price"),
                         url=ad.get("url", ""),
                         description=ad.get("description", ""),
-                        passed_filter=bool(ad.get("passed_filter", False)),
+                        passed_filter=ad.get("passed_filter"),
                     )
                 )
         if listing_objs:

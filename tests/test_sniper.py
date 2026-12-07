@@ -7,6 +7,7 @@ sold/expired detection, TTL pruning, Gemini AI evaluation, and Discord notificat
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -14,11 +15,13 @@ import requests
 
 from blocket_sniper.ai_evaluator import GeminiEvaluator
 from blocket_sniper.client import BlocketIngestor
-from blocket_sniper.config import AIConfig, Config, DiscordConfig, FilterConfig
+from blocket_sniper.config import AIConfig, Config, DiscordConfig, FilterConfig, StorageConfig
 from blocket_sniper.discord_notifier import DiscordNotifier
 from blocket_sniper.filters import DeterministicFilter
 from blocket_sniper.models import Listing
+from blocket_sniper.pipeline import SniperPipeline
 from blocket_sniper.storage import StorageManager
+import main as cli_main
 
 
 class TestListingModel(unittest.TestCase):
@@ -182,39 +185,183 @@ class TestStorageManager(unittest.TestCase):
         self.assertEqual(sync2["price_changed"][0]["old_price"], 4500)
         self.assertEqual(sync2["price_changed"][0]["new_price"], 3800)
 
-    def test_mark_disappeared_as_sold(self):
-        ad1 = Listing(id="101", heading="Phone 1", price=3000, model_name="iPhone 13", phone_key="iPhone 13 128GB")
-        ad2 = Listing(id="102", heading="Phone 2", price=4000, model_name="iPhone 13", phone_key="iPhone 13 128GB")
+    def test_mark_disappeared_as_sold_requires_two_misses_and_resets(self):
+        ad1 = Listing(id="101", heading="iPhone 13 128GB", price=4500, model_name="iPhone 13", phone_key="iPhone 13 128GB")
+        ad2 = Listing(id="102", heading="iPhone 13 128GB", price=4000, model_name="iPhone 13", phone_key="iPhone 13 128GB")
         self.storage.sync_active_listings([ad1, ad2])
 
-        # Next cycle: only ad2 is active -> ad1 has disappeared and should be marked sold/expired
-        sold = self.storage.mark_disappeared_as_sold(current_active_ids={"102"}, model_name="iPhone 13")
-        self.assertEqual(len(sold), 1)
-        self.assertEqual(sold[0]["id"], "101")
-        self.assertEqual(sold[0]["last_known_price"], 3000)
+        # Miss 1: ad1 missing -> missed_cycles=1, still active
+        sold1 = self.storage.mark_disappeared_as_sold(current_active_ids={"102"}, model_name="iPhone 13")
+        self.assertEqual(sold1, [])
+        row = self.storage.conn.execute("SELECT status, missed_cycles FROM listings WHERE ad_id = '101'").fetchone()
+        self.assertEqual(row["status"], "active")
+        self.assertEqual(row["missed_cycles"], 1)
 
-        # Verify DB status
-        cursor = self.storage.conn.execute("SELECT status FROM listings WHERE ad_id = '101'")
-        self.assertEqual(cursor.fetchone()["status"], "sold_or_expired")
+        # Reappearing resets missed_cycles to 0
+        self.storage.sync_active_listings([ad1, ad2])
+        row = self.storage.conn.execute("SELECT status, missed_cycles FROM listings WHERE ad_id = '101'").fetchone()
+        self.assertEqual(row["status"], "active")
+        self.assertEqual(row["missed_cycles"], 0)
 
-    def test_historical_median_and_statistics(self):
-        # Insert 3 sample listings for iPhone 13 128GB
+        # Price drops on ad1 before selling -> last_known_price updated
+        ad1_dropped = Listing(id="101", heading="iPhone 13 128GB", price=3900, model_name="iPhone 13", phone_key="iPhone 13 128GB")
+        self.storage.sync_active_listings([ad1_dropped, ad2])
+
+        # Two consecutive misses confirm sold at final last_known_price (3900)
+        self.assertEqual(self.storage.mark_disappeared_as_sold(current_active_ids={"102"}, model_name="iPhone 13"), [])
+        sold2 = self.storage.mark_disappeared_as_sold(current_active_ids={"102"}, model_name="iPhone 13")
+        self.assertEqual(len(sold2), 1)
+        self.assertEqual(sold2[0]["id"], "101")
+        self.assertEqual(sold2[0]["last_known_price"], 3900)
+
+        row = self.storage.conn.execute("SELECT status, last_known_price FROM listings WHERE ad_id = '101'").fetchone()
+        self.assertEqual(row["status"], "sold")
+        self.assertEqual(row["last_known_price"], 3900)
+
+    def test_sanity_guard_blocks_mass_sold_on_empty_or_partial_fetch(self):
         ads = [
-            Listing(id="1", heading="iPhone 13 128GB", price=4000, model_name="iPhone 13", phone_key="iPhone 13 128GB"),
-            Listing(id="2", heading="iPhone 13 128GB", price=4500, model_name="iPhone 13", phone_key="iPhone 13 128GB"),
-            Listing(id="3", heading="iPhone 13 128GB", price=5000, model_name="iPhone 13", phone_key="iPhone 13 128GB"),
+            Listing(id=str(i), heading="iPhone 13 128GB", price=4200, model_name="iPhone 13", phone_key="iPhone 13 128GB")
+            for i in range(1, 12)
         ]
         self.storage.sync_active_listings(ads)
 
-        median = self.storage.get_historical_median_price("iPhone 13 128GB")
-        self.assertEqual(median, 4500.0)
+        # Empty fetch
+        self.assertEqual(self.storage.mark_disappeared_as_sold(set(), model_name="iPhone 13"), [])
+        # Sudden drop to 2 out of 11 (<30%)
+        self.assertEqual(self.storage.mark_disappeared_as_sold({"1", "2"}, model_name="iPhone 13"), [])
+        misses = self.storage.conn.execute("SELECT SUM(missed_cycles) FROM listings").fetchone()[0]
+        self.assertEqual(misses, 0)
 
-        stats = self.storage.get_market_statistics("iPhone 13")
-        self.assertEqual(stats["total_tracked"], 3)
-        self.assertEqual(stats["active"], 3)
-        self.assertEqual(stats["median_price"], 4500.0)
-        self.assertEqual(stats["min_price"], 4000)
-        self.assertEqual(stats["max_price"], 5000)
+    def test_ttl_expiration_before_sold_and_expired_excluded_from_median(self):
+        # 5 sold ads for baseline
+        sold_ads = [
+            Listing(id=f"s{i}", heading="iPhone 13 128GB", price=p, model_name="iPhone 13", phone_key="iPhone 13 128GB")
+            for i, p in enumerate([4000, 4200, 4400, 4600, 4800])
+        ]
+        # 1 active ad with very low price, 1 stale 30-day ad with huge price
+        active_ad = Listing(id="a1", heading="iPhone 13 128GB", price=2000, model_name="iPhone 13", phone_key="iPhone 13 128GB")
+        stale_ad = Listing(id="e1", heading="iPhone 13 128GB", price=9900, model_name="iPhone 13", phone_key="iPhone 13 128GB")
+        self.storage.sync_active_listings(sold_ads + [active_ad, stale_ad])
+
+        # Mark s0..s4 as sold (2 misses)
+        keep = {"a1", "e1"}
+        self.storage.mark_disappeared_as_sold(keep, model_name="iPhone 13")
+        self.storage.mark_disappeared_as_sold(keep, model_name="iPhone 13")
+
+        # Backdate stale_ad first_seen by 30 days and expire it
+        with self.storage.conn:
+            self.storage.conn.execute(
+                "UPDATE listings SET first_seen = datetime('now', '-30 days') WHERE ad_id = 'e1'"
+            )
+        expired_count = self.storage.expire_old_listings(ttl_days=30)
+        self.assertEqual(expired_count, 1)
+
+        # Reappearing expired ad with same price stays expired
+        self.storage.sync_active_listings([active_ad, stale_ad])
+        status = self.storage.conn.execute("SELECT status FROM listings WHERE ad_id = 'e1'").fetchone()["status"]
+        self.assertEqual(status, "expired")
+
+        # Median must reflect ONLY sold ads (4400.0), ignoring active (2000) and expired (9900)
+        median = self.storage.get_historical_median_price("iPhone 13 128GB", min_samples=5)
+        self.assertEqual(median, 4400.0)
+
+        # If expired ad drops price, it reactivates to active
+        stale_dropped = Listing(id="e1", heading="iPhone 13 128GB", price=4300, model_name="iPhone 13", phone_key="iPhone 13 128GB")
+        sync_res = self.storage.sync_active_listings([active_ad, stale_dropped])
+        self.assertEqual(len(sync_res["price_dropped"]), 1)
+        status_after = self.storage.conn.execute("SELECT status FROM listings WHERE ad_id = 'e1'").fetchone()["status"]
+        self.assertEqual(status_after, "active")
+
+    def test_sold_only_median_quality_guards_and_fallback(self):
+        # 3 clean sold iPhone 13 128GB + 2 defective/cheap sold ads + 2 clean sold iPhone 13 256GB
+        ads = [
+            Listing(id="c1", heading="iPhone 13 128GB", price=4000, model_name="iPhone 13", phone_key="iPhone 13 128GB", passed_filter=True),
+            Listing(id="c2", heading="iPhone 13 128GB", price=4200, model_name="iPhone 13", phone_key="iPhone 13 128GB", passed_filter=True),
+            Listing(id="c3", heading="iPhone 13 128GB", price=4400, model_name="iPhone 13", phone_key="iPhone 13 128GB", passed_filter=True),
+            # Excluded: explicitly failed filter
+            Listing(id="bad1", heading="iPhone 13 128GB", price=2000, model_name="iPhone 13", phone_key="iPhone 13 128GB", passed_filter=False),
+            # Excluded: below min_price
+            Listing(id="bad2", heading="iPhone 13 128GB", price=900, model_name="iPhone 13", phone_key="iPhone 13 128GB", passed_filter=None),
+            # Excluded: defective title
+            Listing(id="bad3", heading="iPhone 13 128GB trasig skärm", price=2100, model_name="iPhone 13", phone_key="iPhone 13 128GB", passed_filter=None),
+            # Clean 256GB ads to give broader model 5 clean samples total
+            Listing(id="m1", heading="iPhone 13 256GB", price=4800, model_name="iPhone 13", phone_key="iPhone 13 256GB", passed_filter=True),
+            Listing(id="m2", heading="iPhone 13 256GB", price=5000, model_name="iPhone 13", phone_key="iPhone 13 256GB", passed_filter=True),
+            Listing(id="keep", heading="iPhone 13 128GB", price=4500, model_name="iPhone 13", phone_key="iPhone 13 128GB"),
+        ]
+        self.storage.sync_active_listings(ads)
+        self.storage.mark_disappeared_as_sold({"keep"}, model_name="iPhone 13")
+        self.storage.mark_disappeared_as_sold({"keep"}, model_name="iPhone 13")
+
+        # Only 3 clean sold samples for 128GB (< 5) and no fallback -> None
+        self.assertIsNone(
+            self.storage.get_historical_median_price("iPhone 13 128GB", fallback_model=None, min_price=1500, min_samples=5)
+        )
+
+        # With fallback_model='iPhone 13', 5 clean sold samples [4000, 4200, 4400, 4800, 5000] -> median 4400.0
+        median = self.storage.get_historical_median_price(
+            "iPhone 13 128GB", fallback_model="iPhone 13", min_price=1500, min_samples=5
+        )
+        self.assertEqual(median, 4400.0)
+
+    def test_price_drop_updates_last_known_price_and_enters_sold_median(self):
+        # 4 steady sold ads + 1 ad that drops price from 5200 -> 4100 before selling
+        steady = [
+            Listing(id=f"s{i}", heading="iPhone 13 128GB", price=p, model_name="iPhone 13", phone_key="iPhone 13 128GB")
+            for i, p in enumerate([4000, 4200, 4400, 4600])
+        ]
+        dropper = Listing(id="d1", heading="iPhone 13 128GB", price=5200, model_name="iPhone 13", phone_key="iPhone 13 128GB")
+        keeper = Listing(id="keep", heading="iPhone 13 128GB", price=4500, model_name="iPhone 13", phone_key="iPhone 13 128GB")
+        self.storage.sync_active_listings(steady + [dropper, keeper])
+
+        dropper_lower = Listing(id="d1", heading="iPhone 13 128GB", price=4100, model_name="iPhone 13", phone_key="iPhone 13 128GB")
+        self.storage.sync_active_listings(steady + [dropper_lower, keeper])
+
+        self.storage.mark_disappeared_as_sold({"keep"}, model_name="iPhone 13")
+        self.storage.mark_disappeared_as_sold({"keep"}, model_name="iPhone 13")
+
+        # Sold prices: [4000, 4100, 4200, 4400, 4600] -> median 4200.0 (not 4400.0 if 5200 were used)
+        self.assertEqual(self.storage.get_historical_median_price("iPhone 13 128GB", min_samples=5), 4200.0)
+
+    def test_wal_mode_and_legacy_schema_migration(self):
+        legacy_db = os.path.join(self.test_dir, "legacy.db")
+        conn = sqlite3.connect(legacy_db)
+        conn.execute(
+            """
+            CREATE TABLE listings (
+                ad_id TEXT PRIMARY KEY,
+                heading TEXT NOT NULL,
+                location TEXT,
+                model TEXT,
+                memory TEXT,
+                phone_key TEXT,
+                initial_price INTEGER,
+                current_price INTEGER,
+                last_known_price INTEGER,
+                status TEXT DEFAULT 'active',
+                first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                sold_or_expired_at TIMESTAMP,
+                url TEXT,
+                description TEXT,
+                passed_filter INTEGER DEFAULT 0,
+                is_deal INTEGER DEFAULT NULL,
+                ai_evaluation TEXT,
+                notified_discord INTEGER DEFAULT 0
+            )
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        migrated = StorageManager(legacy_db)
+        try:
+            cols = {r["name"] for r in migrated.conn.execute("PRAGMA table_info(listings)").fetchall()}
+            self.assertIn("missed_cycles", cols)
+            journal_mode = migrated.conn.execute("PRAGMA journal_mode").fetchone()[0]
+            self.assertEqual(journal_mode.lower(), "wal")
+        finally:
+            migrated.close()
 
     def test_cleanup_ttl(self):
         ad1 = Listing(id="101", heading="Phone 1", price=3000)
@@ -349,7 +496,7 @@ class TestGeminiEvaluator(unittest.TestCase):
         self.assertFalse(res["is_deal"])
 
     def test_evaluate_deal_with_gemini_api_response(self):
-        config = AIConfig(api_key="test-api-key", model="gemini-2.0-flash-lite", min_discount_pct=15.0)
+        config = AIConfig(api_key="test-api-key", model="gemini-3.5-flash-lite", min_discount_pct=15.0)
         evaluator = GeminiEvaluator(config)
 
         listing = Listing(
@@ -401,6 +548,136 @@ class TestDescriptionParser(unittest.TestCase):
         html_payload = '<html><body>{"description":"Fin telefon i bra skick"}</body></html>'
         extracted = BlocketIngestor._extract_description_from_html(html_payload)
         self.assertEqual(extracted, "Fin telefon i bra skick")
+
+
+class TestPipelineModes(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.test_dir, "pipeline_test.db")
+        self.config = Config(
+            storage=StorageConfig(db_path=self.db_path, ttl_days=30, min_sold_samples=5),
+            ai=AIConfig(api_key="", min_discount_pct=15.0),
+            discord=DiscordConfig(webhook_url="https://discord.com/api/webhooks/dummy/123"),
+        )
+        self.config.set_iphone_model("iPhone 13")
+        self.pipeline = SniperPipeline(self.config)
+        self.pipeline.config.client.delay_between_requests = 0
+
+        # Seed 5 sold listings so sold median = 4500 SEK
+        sold_ads = [
+            Listing(id=f"seed{i}", heading="iPhone 13 128GB", price=p, model_name="iPhone 13", phone_key="iPhone 13 128GB", passed_filter=True)
+            for i, p in enumerate([4300, 4400, 4500, 4600, 4700])
+        ]
+        keeper = Listing(id="keeper", heading="iPhone 13 128GB", price=4600, model_name="iPhone 13", phone_key="iPhone 13 128GB")
+        self.pipeline.storage.sync_active_listings(sold_ads + [keeper])
+        self.pipeline.storage.mark_disappeared_as_sold({"keeper"}, model_name="iPhone 13")
+        self.pipeline.storage.mark_disappeared_as_sold({"keeper"}, model_name="iPhone 13")
+
+    def tearDown(self):
+        self.pipeline.shutdown()
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_deal_finder_evaluates_only_new_and_price_dropped_ads(self):
+        # Cycle 1: 1 bargain (3200 SEK) + 1 normal price (4500 SEK) + keeper
+        docs_cycle_1 = [
+            {"id": "keeper", "heading": "iPhone 13 128GB", "price": 4600},
+            {"id": "deal1", "heading": "iPhone 13 128GB", "price": 3200},
+            {"id": "normal1", "heading": "iPhone 13 128GB", "price": 4500},
+        ]
+
+        self.pipeline.ingestor.fetch_all_search_pages = MagicMock(return_value=docs_cycle_1)
+        self.pipeline.ingestor.last_fetch_complete = True
+        self.pipeline.ingestor.fetch_ad_description = MagicMock(return_value="Nyskick, batteri 94%.")
+        self.pipeline.ai_evaluator.evaluate_deal = MagicMock(
+            return_value={"is_deal": True, "deal_score": 9, "reason": "Clean phone, great price."}
+        )
+        self.pipeline.discord_notifier.send_deal_notification = MagicMock(return_value=True)
+
+        deals_1 = self.pipeline.run_deal_finder_cycle()
+        self.assertEqual([d.id for d in deals_1], ["deal1"])
+        # Description fetched ONLY for the 2 new ads (keeper was already in DB)
+        self.assertEqual(self.pipeline.ingestor.fetch_ad_description.call_count, 2)
+        self.assertEqual(self.pipeline.ai_evaluator.evaluate_deal.call_count, 1)
+        self.assertEqual(self.pipeline.discord_notifier.send_deal_notification.call_count, 1)
+
+        # Cycle 2: exact same unchanged active ads -> 0 description fetches, 0 AI calls, 0 Discord alerts
+        self.pipeline.ingestor.fetch_ad_description.reset_mock()
+        self.pipeline.ai_evaluator.evaluate_deal.reset_mock()
+        self.pipeline.discord_notifier.send_deal_notification.reset_mock()
+
+        deals_2 = self.pipeline.run_deal_finder_cycle()
+        self.assertEqual(deals_2, [])
+        self.pipeline.ingestor.fetch_ad_description.assert_not_called()
+        self.pipeline.ai_evaluator.evaluate_deal.assert_not_called()
+        self.pipeline.discord_notifier.send_deal_notification.assert_not_called()
+
+        # Cycle 3: normal1 drops price from 4500 -> 3300 -> evaluated without re-scraping cached description
+        docs_cycle_3 = [
+            {"id": "keeper", "heading": "iPhone 13 128GB", "price": 4600},
+            {"id": "deal1", "heading": "iPhone 13 128GB", "price": 3200},
+            {"id": "normal1", "heading": "iPhone 13 128GB", "price": 3300},
+        ]
+        self.pipeline.ingestor.fetch_all_search_pages = MagicMock(return_value=docs_cycle_3)
+
+        deals_3 = self.pipeline.run_deal_finder_cycle()
+        self.assertEqual([d.id for d in deals_3], ["normal1"])
+        # Description already cached in DB from cycle 1 -> no re-scrape
+        self.pipeline.ingestor.fetch_ad_description.assert_not_called()
+        self.assertEqual(self.pipeline.ai_evaluator.evaluate_deal.call_count, 1)
+        self.assertEqual(self.pipeline.discord_notifier.send_deal_notification.call_count, 1)
+
+        # Cycle 4: new defective ad rejected by detail filter, then drops price -> skipped without AI or re-scrape
+        self.pipeline.ingestor.fetch_ad_description.reset_mock()
+        self.pipeline.ai_evaluator.evaluate_deal.reset_mock()
+        self.pipeline.discord_notifier.send_deal_notification.reset_mock()
+
+        self.pipeline.ingestor.fetch_all_search_pages = MagicMock(
+            return_value=[
+                {"id": "keeper", "heading": "iPhone 13 128GB", "price": 4600},
+                {"id": "bad1", "heading": "iPhone 13 128GB", "price": 3000},
+            ]
+        )
+        self.pipeline.ingestor.fetch_ad_description = MagicMock(return_value="Spricka i skärmen, batteri 75%")
+        self.assertEqual(self.pipeline.run_deal_finder_cycle(), [])
+        self.assertEqual(self.pipeline.ingestor.fetch_ad_description.call_count, 1)
+        self.pipeline.ai_evaluator.evaluate_deal.assert_not_called()
+
+        self.pipeline.ingestor.fetch_ad_description.reset_mock()
+        self.pipeline.ingestor.fetch_all_search_pages = MagicMock(
+            return_value=[
+                {"id": "keeper", "heading": "iPhone 13 128GB", "price": 4600},
+                {"id": "bad1", "heading": "iPhone 13 128GB", "price": 2500},
+            ]
+        )
+        self.assertEqual(self.pipeline.run_deal_finder_cycle(), [])
+        self.pipeline.ingestor.fetch_ad_description.assert_not_called()
+        self.pipeline.ai_evaluator.evaluate_deal.assert_not_called()
+
+    def test_gather_cycle_never_calls_ai_or_discord(self):
+        docs = [{"id": "keeper", "heading": "iPhone 13 128GB", "price": 3000}]
+        self.pipeline.ingestor.fetch_all_search_pages = MagicMock(return_value=docs)
+        self.pipeline.ingestor.last_fetch_complete = True
+        self.pipeline.ingestor.fetch_ad_description = MagicMock(return_value="Bra skick, batteri 90%")
+        self.pipeline.ai_evaluator.evaluate_deal = MagicMock()
+        self.pipeline.discord_notifier.send_deal_notification = MagicMock()
+
+        res = self.pipeline.run_gather_cycle(fetch_descriptions=True)
+        self.assertEqual(res["fetched_count"], 1)
+        self.pipeline.ai_evaluator.evaluate_deal.assert_not_called()
+        self.pipeline.discord_notifier.send_deal_notification.assert_not_called()
+
+
+class TestCLIRunLoop(unittest.TestCase):
+    def test_no_once_defaults_poll_interval_to_300_with_jitter(self):
+        mock_pipeline = MagicMock()
+        mock_pipeline.run_deal_finder_cycle.return_value = []
+
+        # Stop loop on first sleep via KeyboardInterrupt
+        with patch("main.random.uniform", return_value=1.0), patch(
+            "main.time.sleep", side_effect=KeyboardInterrupt
+        ) as mock_sleep:
+            cli_main.run_deal_finder(mock_pipeline, poll_interval=None, run_once=False)
+            mock_sleep.assert_called_once_with(300.0)
 
 
 if __name__ == "__main__":

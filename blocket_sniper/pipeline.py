@@ -1,6 +1,6 @@
 """
 Synchronous pipeline orchestrator for Blocket Sniper.
-Coordinates data gathering, price-change tracking, sold/delisted detection,
+Coordinates data gathering, 30-day TTL expiration, 2-cycle sold detection,
 two-tier deal filtering (Step 1 Deterministic + Step 2 Gemini Flash Lite),
 and robust Discord notifications.
 """
@@ -24,9 +24,10 @@ logger = logging.getLogger("BlocketSniper.Pipeline")
 class SniperPipeline:
     """
     Synchronous end-to-end marketplace pipeline:
-    1. Market Data Gathering & Continuous DB Updates (new ads, price changes, sold status, TTL pruning).
+    1. Market Data Gathering & Continuous DB Updates (TTL expiration, new ads,
+       price changes, 2-cycle sold detection).
     2. Step 1 Deterministic Keyword & Battery Health Filtering.
-    3. Step 2 Gemini Flash Lite AI Deal Evaluation using historical market median.
+    3. Step 2 Gemini Flash Lite AI Deal Evaluation using sold-only market median.
     4. Discord Webhook alerts with error containment and retry guarantees.
     """
 
@@ -41,14 +42,26 @@ class SniperPipeline:
         self.ai_evaluator = GeminiEvaluator(self.config.ai)
         self.discord_notifier = DiscordNotifier(self.config.discord)
 
-    def run_gather_cycle(self, fetch_descriptions: bool = False) -> Dict[str, Any]:
+    @staticmethod
+    def _dedupe_listings_by_id(listings: List[Listing]) -> List[Listing]:
+        """Preserve order while removing duplicate listings by ad ID."""
+        seen: Set[str] = set()
+        unique: List[Listing] = []
+        for item in listings:
+            if item.id not in seen:
+                seen.add(item.id)
+                unique.append(item)
+        return unique
+
+    def run_gather_cycle(self, fetch_descriptions: bool = True) -> Dict[str, Any]:
         """
-        Functionality 1: Gather marketplace baseline data and track lifecycle.
-        - Enforces TTL database cleanup.
-        - Fetches active listings from Blocket API.
-        - Syncs with database (detects new listings and price adjustments).
-        - Detects sold/expired listings (listings in DB no longer in API fetch).
-        - Updates historical prices.
+        Mode 1 (gather): Maintain database and build/update the sold-only price baseline.
+        1. Enforce TTL expiration (active >= ttl_days -> expired) before sold detection.
+        2. Fetch active listings from Blocket API.
+        3. Sync with SQLite: insert new listings, update last_known_price, reset missed_cycles=0.
+        4. Increment missed_cycles on missing active ads; mark sold once missed_cycles >= 2.
+        5. Return counts, updated sold-only market stats, new_listings, and price_dropped_listings.
+        Must NOT run AI evaluation or send Discord alerts.
         """
         logger.info(
             "=== Starting Data Gathering Cycle for %s (Model ID: %s) ===",
@@ -56,8 +69,8 @@ class SniperPipeline:
             self.config.search.model,
         )
 
-        # Step 1: Enforce TTL data retention window
-        deleted_ttl = self.storage.cleanup_ttl(self.config.storage.ttl_days)
+        # Step 1: Enforce TTL expiration BEFORE sold detection
+        expired_count = self.storage.expire_old_listings(self.config.storage.ttl_days)
 
         # Step 2: Fetch active marketplace ads across pages
         raw_docs = self.ingestor.fetch_all_search_pages(
@@ -69,38 +82,61 @@ class SniperPipeline:
         )
 
         if not raw_docs:
-            logger.warning("No listings returned from Blocket search endpoint.")
+            logger.warning("No listings returned from Blocket search endpoint; skipping sold detection.")
+            stats = self.storage.get_market_statistics(
+                model_or_key=self.config.search.model_name,
+                min_price=self.config.filter.min_price,
+            )
             return {
                 "fetched_count": 0,
                 "new_count": 0,
                 "price_changed_count": 0,
+                "price_dropped_count": 0,
                 "sold_count": 0,
-                "ttl_pruned": deleted_ttl,
+                "expired_count": expired_count,
+                "market_stats": stats,
+                "listings": [],
+                "new_listings": [],
+                "price_dropped_listings": [],
             }
 
-        # Step 3: Convert API documents into typed Listing instances
-        listings: List[Listing] = []
+        # Step 3: Convert API documents into deduplicated Listing instances
+        parsed: List[Listing] = []
         for doc in raw_docs:
             item = Listing.from_api_doc(doc, model_hint=self.config.search.model_name)
             if item:
-                listings.append(item)
+                parsed.append(item)
+        listings = self._dedupe_listings_by_id(parsed)
+        listings_by_id = {item.id: item for item in listings}
+        current_active_ids: Set[str] = set(listings_by_id.keys())
 
-        current_active_ids: Set[str] = {item.id for item in listings}
         logger.info("Found %d active listings in current fetch.", len(listings))
 
         # Step 4: Synchronize active listings with SQLite database
         sync_results = self.storage.sync_active_listings(listings)
         new_ads = sync_results["new"]
         price_changed_ads = sync_results["price_changed"]
+        price_dropped_ads = sync_results["price_dropped"]
+
+        new_listings = [
+            listings_by_id[entry["id"]]
+            for entry in new_ads
+            if entry["id"] in listings_by_id
+        ]
+        price_dropped_listings = [
+            listings_by_id[entry["id"]]
+            for entry in price_dropped_ads
+            if entry["id"] in listings_by_id
+        ]
 
         logger.info(
-            "Database Sync: %d new listings added, %d price changes recorded, %d unchanged.",
+            "Database Sync: %d new listings added, %d price changes (%d drops), %d unchanged.",
             len(new_ads),
             len(price_changed_ads),
+            len(price_dropped_ads),
             len(sync_results["unchanged"]),
         )
 
-        # Log details of price drops/changes
         for pc in price_changed_ads:
             direction = "DROPPED" if pc["new_price"] < pc["old_price"] else "INCREASED"
             logger.info(
@@ -112,35 +148,45 @@ class SniperPipeline:
                 pc["new_price"],
             )
 
-        # Step 5: Detect sold or expired listings
-        # Compare today's fetched active IDs against database active listings
-        sold_ads = self.storage.mark_disappeared_as_sold(
-            current_active_ids=current_active_ids,
-            model_name=self.config.search.model_name,
-        )
+        # Optional description fetch for new/price-dropped ads during standalone gather
+        if fetch_descriptions:
+            candidates = self._dedupe_listings_by_id(new_listings + price_dropped_listings)
+            for candidate in candidates:
+                passes_summary, _ = self.filter.evaluate_summary_listing(candidate)
+                if not passes_summary:
+                    candidate.passed_filter = False
+                    self.storage.mark_filter_failed(candidate.id)
+                    continue
+
+                if not candidate.description and candidate.passed_filter is None:
+                    desc = self.ingestor.fetch_ad_description(candidate.id, url=candidate.url)
+                    candidate.description = desc
+                    passes_det, _ = self.filter.evaluate_detail_listing(candidate)
+                    candidate.passed_filter = passes_det
+                    self.storage.update_ad_details(candidate.id, desc, passes_det)
+                    time.sleep(self.config.client.delay_between_requests)
+
+        # Step 5: 2-cycle miss protection for sold detection (guarded against partial scrapes)
+        if not getattr(self.ingestor, "last_fetch_complete", True):
+            logger.warning("Incomplete search fetch detected; skipping sold detection this cycle.")
+            sold_ads = []
+        else:
+            sold_ads = self.storage.mark_disappeared_as_sold(
+                current_active_ids=current_active_ids,
+                model_name=self.config.search.model_name,
+                miss_threshold=2,
+            )
 
         if sold_ads:
-            logger.info("Detected %d ads that sold or were delisted:", len(sold_ads))
+            logger.info("Detected %d ads confirmed sold (>= 2 missed cycles):", len(sold_ads))
             for sold in sold_ads:
                 price_str = f"{sold['last_known_price']} SEK" if sold["last_known_price"] else "N/A"
                 logger.info(
-                    "Item Sold/Expired: [%s] '%s' (Last known price: %s)",
+                    "Item Sold: [%s] '%s' (Final price: %s)",
                     sold["id"],
                     sold["heading"],
                     price_str,
                 )
-
-        # Step 6: Fetch descriptions if explicitly requested
-        if fetch_descriptions:
-            for new_item_info in new_ads:
-                ad_id = new_item_info["id"]
-                matching_listing = next((l for l in listings if l.id == ad_id), None)
-                if matching_listing and not matching_listing.description:
-                    desc = self.ingestor.fetch_ad_description(ad_id, url=matching_listing.url)
-                    matching_listing.description = desc
-                    passes_det = self.filter.check_detail(matching_listing)
-                    self.storage.update_ad_details(ad_id, desc, passes_det)
-                    time.sleep(self.config.client.delay_between_requests)
 
         stats = self.storage.get_market_statistics(
             model_or_key=self.config.search.model_name,
@@ -148,11 +194,12 @@ class SniperPipeline:
         )
 
         logger.info(
-            "Market Baseline for %s: %d total recorded, %d active, %d sold/expired, median price: %s SEK.",
+            "Market Baseline for %s: %d total tracked, %d active, %d sold, %d expired, sold median: %s SEK.",
             self.config.search.model_name,
             stats["total_tracked"],
             stats["active"],
-            stats["sold_or_expired"],
+            stats["sold"],
+            stats["expired"],
             f"{stats['median_price']:,.0f}" if stats["median_price"] else "N/A",
         )
 
@@ -160,78 +207,89 @@ class SniperPipeline:
             "fetched_count": len(listings),
             "new_count": len(new_ads),
             "price_changed_count": len(price_changed_ads),
+            "price_dropped_count": len(price_dropped_listings),
             "sold_count": len(sold_ads),
-            "ttl_pruned": deleted_ttl,
+            "expired_count": expired_count,
             "market_stats": stats,
             "listings": listings,
+            "new_listings": new_listings,
+            "price_dropped_listings": price_dropped_listings,
         }
 
     def run_deal_finder_cycle(self) -> List[Listing]:
         """
-        Functionality 2: Continuous Data Gathering + Two-Step Deal Finding.
-        1. Keeps gathering market data & updating database.
-        2. Step 1: Filters out broken/defective ads and bad battery health (<80%).
-        3. Step 2: Uses Gemini Flash Lite AI with historical median to verify real deals.
-        4. Sends rich Discord webhook embeds and manages retries if network fails.
+        Mode 2 (find-deals): Run gather cycle first, then evaluate ONLY newly
+        discovered or price-dropped ads. Never re-scrapes, re-runs Gemini, or
+        re-alerts unchanged active ads.
         """
         logger.info("=== Starting Deal Finder Cycle ===")
 
-        # Step A: Update database & market reference with latest listings
-        gather_res = self.run_gather_cycle()
-        active_listings: List[Listing] = gather_res.get("listings", [])
+        # Step A: Run gather cycle (skip description pre-fetch; the funnel handles candidates)
+        gather_res = self.run_gather_cycle(fetch_descriptions=False)
+        candidates = self._dedupe_listings_by_id(
+            gather_res.get("new_listings", []) + gather_res.get("price_dropped_listings", [])
+        )
 
-        if not active_listings:
-            logger.info("No active listings to evaluate.")
-            return []
-
-        # Step B: Identify candidate listings to evaluate
         verified_deals: List[Listing] = []
 
-        for listing in active_listings:
-            # 1. Step 1 Deterministic Filtering: Fast summary check (title & min price)
-            passes_summary, reason = DeterministicFilter.evaluate_summary(
-                listing.heading, listing.price, self.config.filter.min_price
-            )
-            if not passes_summary:
+        if not candidates:
+            logger.info("No new or price-dropped ads to evaluate this cycle.")
+            self.retry_unnotified_deals()
+            return verified_deals
+
+        logger.info("Evaluating %d new/price-dropped candidate(s)...", len(candidates))
+
+        for listing in candidates:
+            # Skip price drops on listings already flagged as defective by deterministic filters
+            if listing.passed_filter is False:
+                logger.debug("Skipping [%s] (previously failed deterministic filter).", listing.id)
                 continue
 
-            # Ensure ad description is present
-            if not listing.description:
+            # 1. Step 1 Deterministic Summary Filter (title & min_price)
+            passes_summary, reason = self.filter.evaluate_summary_listing(listing)
+            if not passes_summary:
+                logger.debug("Ad [%s] rejected by summary filter: %s", listing.id, reason)
+                listing.passed_filter = False
+                self.storage.mark_filter_failed(listing.id)
+                continue
+
+            # 2. Fetch description if not already cached in DB, then run Step 1 Detail Filter
+            if not listing.description and listing.passed_filter is None:
                 listing.description = self.ingestor.fetch_ad_description(
                     listing.id, url=listing.url
                 )
                 time.sleep(self.config.client.delay_between_requests)
 
-            # Step 1 Deep Description Filter (defect keywords, locks, battery health < 80%)
-            passes_detail, detail_reason = DeterministicFilter.evaluate_detail(
-                listing.description
-            )
+            passes_detail, detail_reason = self.filter.evaluate_detail_listing(listing)
+            self.storage.update_ad_details(listing.id, listing.description, passes_detail)
+            listing.passed_filter = passes_detail
+
             if not passes_detail:
-                logger.debug("Ad [%s] rejected by Step 1: %s", listing.id, detail_reason)
-                self.storage.update_ad_details(listing.id, listing.description, False)
+                logger.debug("Ad [%s] rejected by detail filter: %s", listing.id, detail_reason)
                 continue
 
-            self.storage.update_ad_details(listing.id, listing.description, True)
-            listing.passed_filter = True
-
-            # 2. Step 2: Historical Median Baseline & Gemini Flash Lite AI Evaluation
+            # 3. Compare asking price against sold-only historical median
             phone_key = listing.phone_key or listing.heading
             historical_median = self.storage.get_historical_median_price(
                 phone_key=phone_key,
                 fallback_model=listing.model_name or self.config.search.model_name,
                 min_price=self.config.filter.min_price,
+                min_samples=self.config.storage.min_sold_samples,
             )
 
             if not historical_median or listing.price is None:
-                logger.debug("No historical median price available yet for '%s'. Skipping deal evaluation.", phone_key)
+                logger.debug(
+                    "Insufficient sold-only baseline (<%d samples) for '%s'. Skipping deal evaluation.",
+                    self.config.storage.min_sold_samples,
+                    phone_key,
+                )
                 continue
 
-            # Compare asking price to historical median
             discount_pct = ((historical_median - listing.price) / historical_median) * 100.0
 
             if discount_pct < self.config.ai.min_discount_pct:
                 logger.debug(
-                    "Ad [%s] price %d SEK is not discounted enough vs median %d SEK (%.1f%% < %.1f%%)",
+                    "Ad [%s] price %d SEK is not discounted enough vs sold median %d SEK (%.1f%% < %.1f%%)",
                     listing.id,
                     listing.price,
                     int(historical_median),
@@ -241,7 +299,7 @@ class SniperPipeline:
                 continue
 
             logger.info(
-                "Potential Deal Detected: [%s] '%s' asking %d SEK vs median %d SEK (%.1f%% discount). Invoking AI...",
+                "Potential Deal Detected: [%s] '%s' asking %d SEK vs sold median %d SEK (%.1f%% discount). Invoking AI...",
                 listing.id,
                 listing.heading,
                 listing.price,
@@ -249,9 +307,9 @@ class SniperPipeline:
                 discount_pct,
             )
 
-            # Call Gemini Flash Lite
+            # 4. Step 2 Gemini Flash Lite evaluation
             ai_result = self.ai_evaluator.evaluate_deal(listing, historical_median)
-            is_deal = ai_result.get("is_deal", False)
+            is_deal = bool(ai_result.get("is_deal", False))
             ai_reason = ai_result.get("reason", "No reason provided.")
             deal_score = ai_result.get("deal_score")
 
@@ -261,6 +319,7 @@ class SniperPipeline:
                 ai_data_json=json.dumps(ai_result),
             )
 
+            # 5. Send Discord webhook alert if verified as a deal
             if is_deal:
                 listing.is_deal = True
                 listing.ai_reason = ai_reason
@@ -268,7 +327,7 @@ class SniperPipeline:
                 verified_deals.append(listing)
 
                 logger.info(
-                    "✅ VERIFIED DEAL! [%s] '%s' - %d SEK (Median: %d SEK, -%.1f%%)\nReason: %s",
+                    "✅ VERIFIED DEAL! [%s] '%s' - %d SEK (Sold Median: %d SEK, -%.1f%%)\nReason: %s",
                     listing.id,
                     listing.heading,
                     listing.price,
@@ -277,7 +336,6 @@ class SniperPipeline:
                     ai_reason,
                 )
 
-                # Send Discord Webhook Alert
                 sent = self.discord_notifier.send_deal_notification(
                     listing=listing,
                     historical_median=historical_median,
@@ -290,7 +348,7 @@ class SniperPipeline:
                 else:
                     logger.warning("Discord alert failed for [%s]; marked to retry next cycle.", listing.id)
 
-        # Step C: Retry any unnotified deals from prior cycles
+        # Retry any unnotified deals from prior cycles
         self.retry_unnotified_deals()
 
         logger.info("Cycle complete. Identified %d verified deals.", len(verified_deals))
@@ -309,8 +367,9 @@ class SniperPipeline:
         for deal in unnotified:
             median = self.storage.get_historical_median_price(
                 deal.phone_key or deal.heading,
-                fallback_model=deal.model_name,
+                fallback_model=deal.model_name or self.config.search.model_name,
                 min_price=self.config.filter.min_price,
+                min_samples=self.config.storage.min_sold_samples,
             ) or (deal.price or 0)
 
             discount_pct = 0.0

@@ -1,0 +1,66 @@
+  Yes—you can run gather for a week to build the sold-only baseline and then switch to find-deals. One important
+  detail: gather runs a single cycle and exits, so for a 1-week warm-up on a Raspberry Pi you should schedule it
+  to run repeatedly (e.g., every 1–6 hours via cron or a systemd timer). Because an ad needs 2 consecutive missed
+  cycles to be marked sold, running gather every few hours lets sales get confirmed the same day instead of taking
+  2 days.
+  ──────
+  1. Pre-Flight Checklist Before Live Scraping
+
+  1. Install dependencies on the Raspberry Pi (preferably in a Python venv):
+    pip install -r requirements.txt
+  (curl_cffi>=0.16.0 and requests>=2.31.0 from requirements.txt)
+  2. Set up Gemini API key (not needed for gather, needed for AI evaluation in find-deals):
+      • Create a key in Google AI Studio.
+      • Export it as GEMINI_API_KEY (or GOOGLE_API_KEY).
+      • Note: The app reads os.getenv(...) directly in blocket_sniper/config.py:99-101 (it does not auto-load a .
+      env file), so export it in your shell / cron / systemd service Environment=.
+      • If omitted, blocket_sniper/ai_evaluator.py:64-80 falls back to rule-based discount matching without
+      crashing.
+  3. Set up Discord Webhook (not needed for gather, needed for alerts in find-deals):
+      • In Discord: Channel Settings → Integrations → Webhooks → New Webhook → Copy Webhook URL.
+      • Export DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/...".
+  4. Do 1 manual live test first:
+    python main.py gather --model "iPhone 15" -v
+  Check that:
+      • Blocket returns listings (no 403 Forbidden WAF blocks from your Pi's IP).
+      • If a model has more than 5 pages of active results on Blocket, raise --pages (default 5), otherwise ads
+      pushed past page 5 will look missing and eventually be marked sold.
+      • Expect the very first gather run to take ~1–2 minutes (it fetches descriptions for every new ad passing
+      the title check); subsequent runs only fetch newly posted ads.
+  5. Verify the baseline before starting find-deals:
+  After your warm-up week, run:
+    python main.py stats --model "iPhone 15"
+  Confirm Confirmed Sold Listings is at least 5 (min_sold_samples) and Sold Median Price is populated. Once ready,
+  run continuous deal finding (defaults to 300s ±15% jitter):
+    python main.py find-deals --model "iPhone 15" --no-once
+  (Running it as a systemd service on the Pi is ideal so it restarts automatically after reboots and keeps your
+  env vars cleanly.)
+  ──────
+  2. Settings You Can Tune
+
+  CLI Flags (main.py:179-250)
+
+  • --model / -m: Target model ("iPhone 13", "iPhone 15", "14", "se"—mapped in IPHONE_MODEL_MAP). Note: each run
+  tracks one model search, so if you want to track multiple models, run separate commands per model.
+  • --pages / -p: Search pages to fetch (default 5). Bump this up (e.g. 8–10) if your model has lots of active
+  listings.
+  • --min-discount: Minimum % below the sold median before calling Gemini (default 15.0). Increase (e.g. 20–25)
+  for fewer/better deals, lower (e.g. 10) to catch more candidates.
+  • --poll-interval: Seconds between find-deals cycles when --no-once is set (default 300s with ±15% jitter).
+  • --ttl-days: Days before an unsold active ad expires (default 30).
+  • --no-fetch-descriptions: Skip description scraping during gather if you ever want fast header-only gathering.
+
+  Config Defaults (blocket_sniper/config.py:33-127)
+
+  • FilterConfig.min_price (1500 SEK): Filters out cases, chargers, and junk prices. You can raise this for newer
+  models (e.g. 2500–3000 for iPhone 15/16) or lower it for older ones (e.g. iPhone SE/11).
+  • FilterConfig.critical_exclusions: Hard-reject keywords in title/description ("trasig", "spricka", "icloud",
+  "låst", "skal", "kartong", "reservdelar", etc.).
+      • Tip: "repor" and "repad" are currently in critical_exclusions. If you are okay with minor cosmetic
+      scratches on a cheap phone and want Gemini to judge whether the wear is acceptable instead of auto-rejecting,
+      remove "repor" and "repad" from that set.
+  • FilterConfig.battery_sub_80_pattern: Regex rejecting battery health < 80%.
+  • StorageConfig.min_sold_samples (5): Minimum sold samples needed for a phone_key (or model_name fallback)
+  median. Lower to 3 for rare storage/model combos, or raise for stricter medians.
+  • ClientConfig.delay_between_requests (0.5s): Polite pause between Blocket page/detail requests. Increase to 1.
+  0–1.5s if you ever see HTTP 429 rate limits.

@@ -33,9 +33,10 @@ IPHONE_MODEL_MAP: Dict[str, str] = {
 class StorageConfig:
     """Database persistence and retention configuration."""
     db_path: str = "sniper_cache.db"
-    # Time-to-live (TTL) window in days. Older ads past this window are pruned from DB.
-    # Can be adjusted anytime to free space.
-    ttl_days: int = 60
+    # Time-to-live (TTL) window in days before active listings are marked expired.
+    ttl_days: int = 30
+    # Minimum number of sold samples required to trust a phone_key or model median.
+    min_sold_samples: int = 5
 
 
 @dataclass
@@ -99,7 +100,7 @@ class AIConfig:
     api_key: str = field(
         default_factory=lambda: os.getenv("GEMINI_API_KEY", os.getenv("GOOGLE_API_KEY", ""))
     )
-    model: str = "gemini-2.0-flash-lite"
+    model: str = "gemini-3.5-flash-lite"
     # Minimum discount % compared to historical median price to trigger Gemini AI evaluation
     min_discount_pct: float = 15.0
     timeout: float = 10.0
@@ -168,7 +169,8 @@ class Config:
             self.search.model = clean_input
             self.search.model_name = f"iPhone (ID: {clean_input})"
         else:
-            # Fallback to text query
+            # Fallback to text query (clear model ID so default model doesn't constrain query)
+            self.search.model = ""
             self.search.query = model_input
             self.search.model_name = model_input
 

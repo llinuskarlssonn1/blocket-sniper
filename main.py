@@ -9,6 +9,7 @@ import argparse
 import copy
 import logging
 from pathlib import Path
+import random
 import sys
 import time
 from typing import Optional
@@ -60,9 +61,9 @@ def print_banner(mode: str, model_name: str) -> None:
     print("=" * 70)
 
 
-def run_gather(pipeline: SniperPipeline, fetch_descriptions: bool = False) -> None:
-    """Execute Functionality 1: Data Gathering & Market Baseline."""
-    print("\n[1/4] Running TTL cleanup and fetching active ads from Blocket...")
+def run_gather(pipeline: SniperPipeline, fetch_descriptions: bool = True) -> None:
+    """Execute Mode 1: Data Gathering & Sold-Only Market Baseline."""
+    print("\n[1/4] Enforcing 30-day TTL expiration and fetching active ads from Blocket...")
     results = pipeline.run_gather_cycle(fetch_descriptions=fetch_descriptions)
 
     print("\n" + "=" * 70)
@@ -71,29 +72,31 @@ def run_gather(pipeline: SniperPipeline, fetch_descriptions: bool = False) -> No
     print(f"  Total Active Ads Fetched:      {results['fetched_count']}")
     print(f"  New Listings Added to DB:      {results['new_count']}")
     print(f"  Price Adjustments Tracked:     {results['price_changed_count']}")
-    print(f"  Items Marked as Sold/Expired:  {results['sold_count']}")
-    if results.get("ttl_pruned", 0) > 0:
-        print(f"  Old Listings Pruned (TTL):     {results['ttl_pruned']}")
+    print(f"  Items Confirmed Sold:          {results['sold_count']}")
+    print(f"  Items Expired (TTL):           {results.get('expired_count', 0)}")
 
     stats = results.get("market_stats", {})
     if stats:
         print("-" * 70)
-        print("  MARKET REFERENCE BASELINE:")
+        print("  SOLD-ONLY MARKET REFERENCE BASELINE:")
         print(f"  Total Ads Tracked in DB:       {stats.get('total_tracked', 0)}")
         print(f"  Currently Active in Market:    {stats.get('active', 0)}")
-        print(f"  Total Sold / Ended:            {stats.get('sold_or_expired', 0)}")
+        print(f"  Total Confirmed Sold:          {stats.get('sold', 0)}")
+        print(f"  Total Expired (TTL):           {stats.get('expired', 0)}")
         if stats.get("median_price"):
-            print(f"  Historical Median Price:       {stats['median_price']:,.0f} SEK")
-            print(f"  Price Range:                   {stats.get('min_price', 0):,} - {stats.get('max_price', 0):,} SEK")
+            print(f"  Sold Median Price:             {stats['median_price']:,.0f} SEK (n={stats.get('sample_size', 0)})")
+            print(f"  Sold Price Range:              {stats.get('min_price', 0):,} - {stats.get('max_price', 0):,} SEK")
         else:
-            print("  Historical Median Price:       Pending more data (run gather daily to build baseline)")
+            print("  Sold Median Price:             Pending more sold data (run gather daily to build baseline)")
     print("=" * 70 + "\n")
 
 
 def run_deal_finder(pipeline: SniperPipeline, poll_interval: Optional[int] = None, run_once: bool = True) -> None:
-    """Execute Functionality 2: Two-Step Deal Finding with Gemini AI + Discord Alerts."""
+    """Execute Mode 2: Two-Step Deal Finding with Gemini AI + Discord Alerts."""
+    effective_interval = poll_interval if poll_interval is not None else 300
+
     while True:
-        print("\n[1/3] Updating market database and evaluating deals...")
+        print("\n[1/3] Updating market database and evaluating new/price-dropped deals...")
         deals = pipeline.run_deal_finder_cycle()
 
         print("\n" + "=" * 70)
@@ -112,19 +115,20 @@ def run_deal_finder(pipeline: SniperPipeline, poll_interval: Optional[int] = Non
             print("  No new verified deals matching criteria in this cycle.")
             print("=" * 70)
 
-        if run_once or not poll_interval:
+        if run_once:
             break
 
-        print(f"\nWaiting {poll_interval}s before next polling cycle (Ctrl+C to stop)...")
+        sleep_seconds = max(1.0, effective_interval * random.uniform(0.85, 1.15))
+        print(f"\nWaiting ~{sleep_seconds:.0f}s (base {effective_interval}s ±15% jitter) before next polling cycle (Ctrl+C to stop)...")
         try:
-            time.sleep(poll_interval)
+            time.sleep(sleep_seconds)
         except KeyboardInterrupt:
             print("\nPolling stopped by user.")
             break
 
 
 def print_stats(pipeline: SniperPipeline, model_name: str) -> None:
-    """Display detailed statistics for the target model."""
+    """Display detailed sold-only market statistics for the target model."""
     stats = pipeline.storage.get_market_statistics(
         model_or_key=model_name,
         min_price=pipeline.config.filter.min_price,
@@ -134,14 +138,15 @@ def print_stats(pipeline: SniperPipeline, model_name: str) -> None:
     print("=" * 70)
     print(f"  Total Ads Tracked:         {stats.get('total_tracked', 0)}")
     print(f"  Currently Active Listings: {stats.get('active', 0)}")
-    print(f"  Sold / Delisted Listings:  {stats.get('sold_or_expired', 0)}")
+    print(f"  Confirmed Sold Listings:   {stats.get('sold', 0)}")
+    print(f"  Expired Listings (TTL):    {stats.get('expired', 0)}")
     print(f"  Price Drops Recorded:      {stats.get('price_drops_recorded', 0)}")
     if stats.get("median_price"):
-        print(f"  Historical Median Price:   {stats['median_price']:,.0f} SEK")
-        print(f"  Historical Lowest Price:   {stats.get('min_price', 0):,} SEK")
-        print(f"  Historical Highest Price:  {stats.get('max_price', 0):,} SEK")
+        print(f"  Sold Median Price:         {stats['median_price']:,.0f} SEK (n={stats.get('sample_size', 0)})")
+        print(f"  Sold Lowest Price:         {stats.get('min_price', 0):,} SEK")
+        print(f"  Sold Highest Price:        {stats.get('max_price', 0):,} SEK")
     else:
-        print("  Median Price:              Insufficient data")
+        print("  Sold Median Price:         Insufficient sold data")
     print("=" * 70 + "\n")
 
 
@@ -200,7 +205,7 @@ Examples:
         "--ttl-days",
         type=int,
         default=None,
-        help="TTL window in days for retaining ads before pruning (default: 60).",
+        help="TTL window in days before active ads expire (default: 30).",
     )
 
     parser.add_argument(
@@ -214,7 +219,7 @@ Examples:
         "--poll-interval",
         type=int,
         default=None,
-        help="Seconds to wait between polling cycles in continuous mode (e.g. 300 for 5 min).",
+        help="Seconds to wait between polling cycles in continuous mode (default: 300 when --no-once is set).",
     )
 
     parser.add_argument(
@@ -228,13 +233,22 @@ Examples:
         "--no-once",
         dest="once",
         action="store_false",
-        help="Run indefinitely in a loop with --poll-interval.",
+        help="Run indefinitely in a loop with --poll-interval (defaults to 300s).",
     )
 
     parser.add_argument(
         "--fetch-descriptions",
+        dest="fetch_descriptions",
         action="store_true",
-        help="Fetch full ad descriptions during gather cycle (default: only fetch during deal-finder).",
+        default=True,
+        help="Fetch full ad descriptions for new ads during gather cycle (default: enabled).",
+    )
+
+    parser.add_argument(
+        "--no-fetch-descriptions",
+        dest="fetch_descriptions",
+        action="store_false",
+        help="Skip fetching ad descriptions during gather cycle.",
     )
 
     parser.add_argument(

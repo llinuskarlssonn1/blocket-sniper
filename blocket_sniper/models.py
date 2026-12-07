@@ -21,11 +21,12 @@ class Listing:
     memory: Optional[str] = None
     model_name: Optional[str] = None
     phone_key: Optional[str] = None
-    passed_filter: bool = False
+    passed_filter: Optional[bool] = None
     is_deal: Optional[bool] = None
     ai_reason: Optional[str] = None
     deal_score: Optional[float] = None
     status: str = "active"
+    missed_cycles: int = 0
     first_seen: Optional[str] = None
     last_seen: Optional[str] = None
     sold_or_expired_at: Optional[str] = None
@@ -157,6 +158,7 @@ class Listing:
             "ai_reason": self.ai_reason,
             "deal_score": self.deal_score,
             "status": self.status,
+            "missed_cycles": self.missed_cycles,
             "first_seen": self.first_seen,
             "last_seen": self.last_seen,
             "sold_or_expired_at": self.sold_or_expired_at,
