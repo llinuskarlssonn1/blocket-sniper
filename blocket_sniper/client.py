@@ -1,13 +1,13 @@
 """
-Network client for interacting with Blocket endpoints.
-Handles browser fingerprint spoofing, concurrency limiting, and HTML parsing.
+Network client for interacting with Blocket endpoints synchronously.
+Handles browser fingerprint spoofing via curl_cffi and robust HTML/JSON description extraction.
 """
 
-import asyncio
 import html
 import logging
 import re
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 from curl_cffi import requests
 
 from blocket_sniper.config import DEFAULT_CONFIG, ClientConfig, SearchConfig
@@ -17,53 +17,60 @@ logger = logging.getLogger("BlocketSniper.Client")
 
 class BlocketIngestor:
     """
-    Asynchronous network engine handling browser fingerprint spoofing,
-    session pooling, rate-limiting, and error handling.
+    Synchronous network engine handling browser fingerprint spoofing,
+    session reuse, rate-limiting, and error handling.
     """
 
     def __init__(
         self,
-        max_concurrent_requests: Optional[int] = None,
         client_config: Optional[ClientConfig] = None,
         search_config: Optional[SearchConfig] = None,
     ) -> None:
         self.client_config = client_config or DEFAULT_CONFIG.client
         self.search_config = search_config or DEFAULT_CONFIG.search
 
-        concurrency = (
-            max_concurrent_requests
-            if max_concurrent_requests is not None
-            else self.client_config.max_concurrent_requests
-        )
-
-        self.session = requests.AsyncSession(
+        # Synchronous curl_cffi session with browser TLS fingerprint impersonation
+        self.session = requests.Session(
             impersonate=self.client_config.impersonate_profile
         )
-        self.semaphore = asyncio.Semaphore(concurrency)
         self.headers = dict(self.client_config.headers)
 
-    async def fetch_search_page(
+    def fetch_search_page(
         self,
         brand: Optional[str] = None,
         category: Optional[str] = None,
         model: Optional[str] = None,
+        query: Optional[str] = None,
+        page: int = 1,
         retries: Optional[int] = None,
-    ) -> List[Dict[str, Any]]:
+    ) -> Tuple[List[Dict[str, Any]], int, int]:
         """
-        Query the Blocket BAP search API for listings matching criteria.
+        Query the Blocket BAP search API synchronously for listings matching criteria.
+        Returns a tuple: (docs_list, total_matches, last_page_number).
         Retries on rate-limiting with exponential backoff.
         """
         base_url = self.search_config.base_url
-        params = {
+        params: Dict[str, Any] = {
             "brand": brand or self.search_config.brand,
             "product_category": category or self.search_config.category,
-            "mobile_model": model or self.search_config.model,
+            "page": page,
         }
+
+        # Model ID filter if provided
+        selected_model = model or self.search_config.model
+        if selected_model:
+            params["mobile_model"] = selected_model
+
+        # Free-text search query if provided
+        selected_query = query or self.search_config.query
+        if selected_query:
+            params["q"] = selected_query
+
         max_retries = retries if retries is not None else self.search_config.retries
 
         for attempt in range(1, max_retries + 1):
             try:
-                response = await self.session.get(
+                response = self.session.get(
                     url=base_url,
                     headers=self.headers,
                     params=params,
@@ -72,14 +79,22 @@ class BlocketIngestor:
 
                 if response.status_code == 200:
                     payload = response.json()
-                    return payload.get("docs", [])
+                    docs = payload.get("docs", [])
+                    metadata = payload.get("metadata", {})
+                    paging = metadata.get("paging", {})
+                    result_size = metadata.get("result_size", {})
+
+                    total_matches = result_size.get("match_count", len(docs))
+                    last_page = paging.get("last", 1)
+                    return docs, total_matches, last_page
+
                 elif response.status_code == 429:
                     backoff = 2**attempt
                     logger.warning("Rate limited (429). Exponential backoff: %ds", backoff)
-                    await asyncio.sleep(backoff)
+                    time.sleep(backoff)
                 elif response.status_code == 403:
                     logger.error("403 Forbidden: WAF blocked connection.")
-                    return []
+                    return [], 0, 1
                 else:
                     logger.warning(
                         "Search request failed with status: %d (attempt %d/%d)",
@@ -87,53 +102,95 @@ class BlocketIngestor:
                         attempt,
                         max_retries,
                     )
+                    time.sleep(1)
             except Exception as e:
                 logger.error("Network fault during search: %s", e)
-                await asyncio.sleep(1)
+                time.sleep(1)
 
-        return []
+        return [], 0, 1
 
-    async def fetch_ad_description(self, ad_id: str, url: Optional[str] = None) -> str:
+    def fetch_all_search_pages(
+        self,
+        brand: Optional[str] = None,
+        category: Optional[str] = None,
+        model: Optional[str] = None,
+        query: Optional[str] = None,
+        max_pages: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
         """
-        Fetch ad detail page and extract the full description from SSR hydration state or JSON payload.
+        Fetch multiple pages of active listings synchronously up to max_pages.
+        """
+        target_max_pages = (
+            max_pages if max_pages is not None else self.search_config.max_pages
+        )
+        all_docs: List[Dict[str, Any]] = []
+        page = 1
+
+        while page <= target_max_pages:
+            logger.info("Fetching search results page %d of %d...", page, target_max_pages)
+            docs, total_matches, last_page = self.fetch_search_page(
+                brand=brand,
+                category=category,
+                model=model,
+                query=query,
+                page=page,
+            )
+
+            if not docs:
+                break
+
+            all_docs.extend(docs)
+
+            if page >= last_page:
+                break
+
+            page += 1
+            # Polite pause between pages
+            time.sleep(self.client_config.delay_between_requests)
+
+        logger.info("Completed search fetch. Retrieved %d total ads.", len(all_docs))
+        return all_docs
+
+    def fetch_ad_description(self, ad_id: str, url: Optional[str] = None) -> str:
+        """
+        Fetch ad detail page synchronously and extract description from SSR JSON payload or HTML.
         """
         target_url = url or f"https://www.blocket.se/recommerce/forsale/item/{ad_id}"
 
-        async with self.semaphore:
-            try:
-                response = await self.session.get(
-                    target_url,
+        try:
+            response = self.session.get(
+                target_url,
+                headers=self.headers,
+                timeout=self.client_config.detail_timeout,
+            )
+            if response.status_code == 404 and "recommerce" in target_url:
+                # Fallback to legacy URL format if recommerce returns 404
+                fallback_url = f"https://www.blocket.se/annons/{ad_id}"
+                response = self.session.get(
+                    fallback_url,
                     headers=self.headers,
                     timeout=self.client_config.detail_timeout,
                 )
-                if response.status_code == 404 and "recommerce" in target_url:
-                    # Fallback to legacy URL format if recommerce returns 404
-                    fallback_url = f"https://www.blocket.se/annons/{ad_id}"
-                    response = await self.session.get(
-                        fallback_url,
-                        headers=self.headers,
-                        timeout=self.client_config.detail_timeout,
-                    )
 
-                if response.status_code != 200:
-                    logger.warning("Ad %s returned HTTP status %d at %s", ad_id, response.status_code, target_url)
-                    return ""
+            if response.status_code != 200:
+                logger.warning("Ad %s returned HTTP status %d at %s", ad_id, response.status_code, target_url)
+                return ""
 
-                # 1. Try parsing JSON directly (recommerce endpoint returns pure JSON when requested with API headers)
-                try:
-                    payload = response.json()
-                    if isinstance(payload, dict):
-                        desc = payload.get("itemData", {}).get("description")
-                        if desc:
-                            return desc.strip()
-                except Exception:
-                    pass
+            # 1. Try parsing JSON directly (recommerce endpoint returns pure JSON with application/json headers)
+            try:
+                payload = response.json()
+                if isinstance(payload, dict):
+                    desc = payload.get("itemData", {}).get("description")
+                    if desc:
+                        return desc.strip()
+            except Exception:
+                pass
 
-                # 2. Fallback to HTML extraction
-                return self._extract_description_from_html(response.text)
+            # 2. Fallback to HTML extraction
+            return self._extract_description_from_html(response.text)
 
-            except Exception as e:
-                logger.warning("Detail fetch error on ad %s: %s", ad_id, e)
+        except Exception as e:
+            logger.warning("Detail fetch error on ad %s: %s", ad_id, e)
 
         return ""
 
@@ -165,12 +222,12 @@ class BlocketIngestor:
 
         return ""
 
-    async def close(self) -> None:
-        """Close client session."""
-        await self.session.close()
+    def close(self) -> None:
+        """Close client session synchronously."""
+        self.session.close()
 
-    async def __aenter__(self) -> "BlocketIngestor":
+    def __enter__(self) -> "BlocketIngestor":
         return self
 
-    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        await self.close()
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()

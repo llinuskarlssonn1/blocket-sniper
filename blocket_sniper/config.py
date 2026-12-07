@@ -1,27 +1,72 @@
 """
-Configuration settings for the Blocket Sniper bot.
-Centralizes API endpoints, browser headers, search parameters, and filter rules.
+Configuration settings for Blocket Sniper.
+Centralizes API endpoints, browser headers, search parameters, filter rules,
+database settings, Gemini AI deal evaluation, and Discord webhook notifications.
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, Set
+import os
+from typing import Dict, Optional, Set
+
+
+# Map human-readable iPhone model names to Blocket's mobile_model filter ID
+IPHONE_MODEL_MAP: Dict[str, str] = {
+    "iphone 11": "1",
+    "iphone 12": "3",
+    "iphone 13": "4",
+    "iphone 14": "5",
+    "iphone 15": "6",
+    "iphone 16": "7",
+    "iphone se": "2",
+    # Short forms
+    "11": "1",
+    "12": "3",
+    "13": "4",
+    "14": "5",
+    "15": "6",
+    "16": "7",
+    "se": "2",
+}
 
 
 @dataclass
 class StorageConfig:
-    """Database persistence configuration."""
+    """Database persistence and retention configuration."""
     db_path: str = "sniper_cache.db"
+    # Time-to-live (TTL) window in days. Older ads past this window are pruned from DB.
+    # Can be adjusted anytime to free space.
+    ttl_days: int = 60
 
 
 @dataclass
 class FilterConfig:
-    """Rules and exclusions for deal evaluation."""
+    """Rules and exclusions for deal evaluation (Step 1 Deterministic Filter)."""
+    # Exclude accessories, phone cases, and junk pricing below this amount (SEK)
     min_price: int = 1500
 
+    # Keywords in heading or description that immediately disqualify an ad
     critical_exclusions: Set[str] = field(
         default_factory=lambda: {
             "trasig",
-            
+            "defekt",
+            "spricka",
+            "krossad",
+            "repor",
+            "repad",
+            "glapp",
+            "icloud",
+            "låst",
+            "reservdelar",
+            "kartong",
+            "endast låda",
+            "skal",
+            "fodral",
+            "sönder",
+            "fungerar ej",
+            "startar ej",
+            "touch ur funktion",
+            "fuktskadad",
+            "bortskänkes",
         }
     )
 
@@ -39,18 +84,45 @@ class SearchConfig:
     )
     brand: str = "631"                # Apple
     category: str = "2.93.3217.39"     # Mobiltelefoner
-    # 6 = iPhone 15
-    # 5 = iphone 14
-    model: str = "6"                  # iPhone
+    # mobile_model ID on Blocket (e.g. '4'=iPhone 13, '5'=iPhone 14, '6'=iPhone 15)
+    model: str = "6"
+    model_name: str = "iPhone 15"
+    query: Optional[str] = None       # Optional free-text search (q param)
+    max_pages: int = 5                # Number of search pages to paginate through
     retries: int = 3
 
 
 @dataclass
+class AIConfig:
+    """Gemini Flash Lite configuration for Step 2 AI deal evaluation."""
+    # API key read from environment variable or set directly here
+    api_key: str = field(
+        default_factory=lambda: os.getenv("GEMINI_API_KEY", os.getenv("GOOGLE_API_KEY", ""))
+    )
+    model: str = "gemini-2.0-flash-lite"
+    # Minimum discount % compared to historical median price to trigger Gemini AI evaluation
+    min_discount_pct: float = 15.0
+    timeout: float = 10.0
+
+
+@dataclass
+class DiscordConfig:
+    """Discord webhook notification settings."""
+    # Webhook URL read from environment or set directly here
+    webhook_url: str = field(
+        default_factory=lambda: os.getenv("DISCORD_WEBHOOK_URL", "")
+    )
+    # Strict 5.0 second timeout to ensure polling loop never hangs
+    timeout: float = 5.0
+    enabled: bool = True
+
+
+@dataclass
 class ClientConfig:
-    """Network, rate limiting, and browser fingerprint impersonation settings."""
-    max_concurrent_requests: int = 4
+    """Synchronous network settings and browser impersonation."""
     search_timeout: float = 10.0
     detail_timeout: float = 8.0
+    delay_between_requests: float = 0.5  # Polite delay between requests
     impersonate_profile: str = "chrome110"
 
     headers: Dict[str, str] = field(
@@ -76,11 +148,29 @@ class ClientConfig:
 
 @dataclass
 class Config:
-    """Root configuration combining all sub-configurations."""
+    """Root configuration combining all components."""
+    # Operational mode: 'gather' for market baseline gathering, 'find-deals' for deal finding
+    mode: str = "gather"
     storage: StorageConfig = field(default_factory=StorageConfig)
     filter: FilterConfig = field(default_factory=FilterConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
+    ai: AIConfig = field(default_factory=AIConfig)
+    discord: DiscordConfig = field(default_factory=DiscordConfig)
     client: ClientConfig = field(default_factory=ClientConfig)
+
+    def set_iphone_model(self, model_input: str) -> None:
+        """Easily set the target iPhone model by name or ID (e.g. 'iPhone 13' or '13' or '4')."""
+        clean_input = model_input.strip().lower()
+        if clean_input in IPHONE_MODEL_MAP:
+            self.search.model = IPHONE_MODEL_MAP[clean_input]
+            self.search.model_name = f"iPhone {clean_input.replace('iphone', '').strip().upper()}"
+        elif clean_input.isdigit():
+            self.search.model = clean_input
+            self.search.model_name = f"iPhone (ID: {clean_input})"
+        else:
+            # Fallback to text query
+            self.search.query = model_input
+            self.search.model_name = model_input
 
 
 # Default shared configuration instance

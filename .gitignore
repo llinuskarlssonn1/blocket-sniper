@@ -1,3 +1,9 @@
+# SQLite databases
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

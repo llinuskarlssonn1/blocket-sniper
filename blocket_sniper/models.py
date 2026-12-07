@@ -1,10 +1,11 @@
 """
 Data models for Blocket Sniper.
-Provides strongly typed structures for marketplace listings.
+Provides strongly typed structures for marketplace listings and metadata extraction.
 """
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+import re
+from typing import Any, Dict, Optional, Tuple
 
 
 @dataclass
@@ -17,10 +18,81 @@ class Listing:
     location: Optional[str] = None
     url: str = ""
     description: str = ""
+    memory: Optional[str] = None
+    model_name: Optional[str] = None
+    phone_key: Optional[str] = None
     passed_filter: bool = False
+    is_deal: Optional[bool] = None
+    ai_reason: Optional[str] = None
+    deal_score: Optional[float] = None
+    status: str = "active"
+    first_seen: Optional[str] = None
+    last_seen: Optional[str] = None
+    sold_or_expired_at: Optional[str] = None
+    notified_discord: bool = False
+
+    @staticmethod
+    def extract_model_and_memory(
+        heading: str,
+        memory_doc: Optional[str] = None,
+        model_hint: Optional[str] = None,
+    ) -> Tuple[str, str, str]:
+        """
+        Extract normalized model (e.g. 'iPhone 13 Pro Max'), storage capacity (e.g. '128GB'),
+        and combined phone key (e.g. 'iPhone 13 Pro Max 128GB').
+        """
+        clean = heading.lower()
+
+        # 1. Determine storage size
+        storage = ""
+        if memory_doc:
+            storage = str(memory_doc).replace(" ", "").upper()
+        if not storage:
+            storage_match = re.search(r"\b(64|128|256|512)\s*(?:gb|g)\b", clean, re.IGNORECASE)
+            if storage_match:
+                storage = f"{storage_match.group(1)}GB"
+            elif re.search(r"\b1\s*tb\b", clean, re.IGNORECASE):
+                storage = "1TB"
+            elif re.search(r"\b2\s*tb\b", clean, re.IGNORECASE):
+                storage = "2TB"
+
+        # 2. Determine normalized model
+        # Check specific variants first (Pro Max, Pro, Plus, Mini)
+        model = ""
+        for gen in ["17", "16", "15", "14", "13", "12", "11", "x", "xr", "xs", "se"]:
+            if f"iphone {gen}" in clean or f"iphone{gen}" in clean or (f" {gen} " in f" {clean} " and "iphone" in clean):
+                gen_name = gen.upper() if gen in ["x", "xr", "xs", "se"] else gen
+                if "pro max" in clean:
+                    model = f"iPhone {gen_name} Pro Max"
+                elif "pro" in clean:
+                    model = f"iPhone {gen_name} Pro"
+                elif "plus" in clean:
+                    model = f"iPhone {gen_name} Plus"
+                elif "mini" in clean:
+                    model = f"iPhone {gen_name} Mini"
+                else:
+                    model = f"iPhone {gen_name}"
+                break
+
+        if not model and model_hint:
+            model = model_hint
+        elif not model:
+            model = "iPhone"
+
+        # 3. Create composite phone key e.g. "iPhone 13 128GB"
+        if storage:
+            phone_key = f"{model} {storage}"
+        else:
+            phone_key = model
+
+        return model, storage, phone_key
 
     @classmethod
-    def from_api_doc(cls, doc: Dict[str, Any]) -> Optional["Listing"]:
+    def from_api_doc(
+        cls,
+        doc: Dict[str, Any],
+        model_hint: Optional[str] = None,
+    ) -> Optional["Listing"]:
         """
         Construct a Listing instance from raw JSON doc returned by the search API.
         Returns None if no valid ID is found.
@@ -47,10 +119,15 @@ class Listing:
             except (ValueError, TypeError):
                 price = None
 
-        heading = doc.get("heading") or ""
+        heading = (doc.get("heading") or "").strip()
         location = doc.get("location")
         canonical_url = doc.get("canonical_url")
         url = canonical_url or f"https://www.blocket.se/recommerce/forsale/item/{ad_id}"
+
+        memory_doc = doc.get("memory_size")
+        model, storage, phone_key = cls.extract_model_and_memory(
+            heading, memory_doc=memory_doc, model_hint=model_hint
+        )
 
         return cls(
             id=ad_id,
@@ -58,6 +135,9 @@ class Listing:
             price=price,
             location=location,
             url=url,
+            memory=storage,
+            model_name=model,
+            phone_key=phone_key,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -69,7 +149,18 @@ class Listing:
             "location": self.location,
             "url": self.url,
             "description": self.description,
+            "memory": self.memory,
+            "model_name": self.model_name,
+            "phone_key": self.phone_key,
             "passed_filter": self.passed_filter,
+            "is_deal": self.is_deal,
+            "ai_reason": self.ai_reason,
+            "deal_score": self.deal_score,
+            "status": self.status,
+            "first_seen": self.first_seen,
+            "last_seen": self.last_seen,
+            "sold_or_expired_at": self.sold_or_expired_at,
+            "notified_discord": self.notified_discord,
         }
 
     def __getitem__(self, key: str) -> Any:
