@@ -56,6 +56,40 @@ class TestListingModel(unittest.TestCase):
         self.assertEqual(s, "512GB")
         self.assertEqual(key, "iPhone 14 Pro Max 512GB")
 
+        # Test iPhone 17 variants (regular, Air, Pro, Pro Max)
+        m, s, key = Listing.extract_model_and_memory("Apple iPhone 17 256 GB vit")
+        self.assertEqual((m, s, key), ("iPhone 17", "256GB", "iPhone 17 256GB"))
+
+        m, s, key = Listing.extract_model_and_memory("iPhone 17 Air 256GB")
+        self.assertEqual((m, s, key), ("iPhone 17 Air", "256GB", "iPhone 17 Air 256GB"))
+
+        m, s, key = Listing.extract_model_and_memory("IPhone Air", memory_doc="256 GB", model_hint="iPhone 17")
+        self.assertEqual((m, s, key), ("iPhone 17 Air", "256GB", "iPhone 17 Air 256GB"))
+
+        # Ensure unrelated words like AirPods don't trigger Air variant
+        m, s, key = Listing.extract_model_and_memory("iPhone 17 256GB med AirPods")
+        self.assertEqual((m, s, key), ("iPhone 17", "256GB", "iPhone 17 256GB"))
+
+        m, s, key = Listing.extract_model_and_memory("iPhone 17 Pro| 256GB | Klass A")
+        self.assertEqual((m, s, key), ("iPhone 17 Pro", "256GB", "iPhone 17 Pro 256GB"))
+
+        m, s, key = Listing.extract_model_and_memory("Apple iPhone 17 Pro Max 1 TB")
+        self.assertEqual((m, s, key), ("iPhone 17 Pro Max", "1TB", "iPhone 17 Pro Max 1TB"))
+
+        m, s, key = Listing.extract_model_and_memory("Säljer Iphone 17PRO MAX", memory_doc="256 GB")
+        self.assertEqual((m, s, key), ("iPhone 17 Pro Max", "256GB", "iPhone 17 Pro Max 256GB"))
+
+    def test_set_iphone_17_model_config(self):
+        cfg = Config()
+        cfg.set_iphone_model("iPhone 17")
+        self.assertEqual(cfg.search.model, "3066")
+        self.assertEqual(cfg.search.model_name, "iPhone 17")
+
+        cfg_short = Config()
+        cfg_short.set_iphone_model("17")
+        self.assertEqual(cfg_short.search.model, "3066")
+        self.assertEqual(cfg_short.search.model_name, "iPhone 17")
+
     def test_from_api_doc_numeric_price(self):
         doc = {"id": "999", "heading": "iPhone 14 128gb", "price": 4000}
         listing = Listing.from_api_doc(doc)
@@ -663,6 +697,27 @@ class TestPipelineModes(unittest.TestCase):
 
         res = self.pipeline.run_gather_cycle(fetch_descriptions=True)
         self.assertEqual(res["fetched_count"], 1)
+        self.pipeline.ai_evaluator.evaluate_deal.assert_not_called()
+        self.pipeline.discord_notifier.send_deal_notification.assert_not_called()
+
+    def test_deal_finder_strictly_requires_min_sold_samples_for_exact_phone_key(self):
+        # setUp seeded 5 sold ads for 'iPhone 13 128GB', but 0 sold ads for 'iPhone 13 256GB'
+        # and 0 sold ads for 'iPhone 13 Pro 128GB'. Deal finder must NOT fall back to 'iPhone 13'.
+        docs = [
+            {"id": "keeper", "heading": "iPhone 13 128GB", "price": 4600},
+            {"id": "cheap_256", "heading": "iPhone 13 256GB", "price": 2500},
+            {"id": "cheap_pro", "heading": "iPhone 13 Pro 128GB", "price": 2500},
+        ]
+        self.pipeline.ingestor.fetch_all_search_pages = MagicMock(return_value=docs)
+        self.pipeline.ingestor.last_fetch_complete = True
+        self.pipeline.ingestor.fetch_ad_description = MagicMock(return_value="Nyskick, batteri 95%")
+        self.pipeline.ai_evaluator.evaluate_deal = MagicMock()
+        self.pipeline.discord_notifier.send_deal_notification = MagicMock()
+
+        deals = self.pipeline.run_deal_finder_cycle()
+        self.assertEqual(deals, [])
+        # Descriptions are still fetched & cached so future sold baseline stays clean
+        self.assertEqual(self.pipeline.ingestor.fetch_ad_description.call_count, 2)
         self.pipeline.ai_evaluator.evaluate_deal.assert_not_called()
         self.pipeline.discord_notifier.send_deal_notification.assert_not_called()
 

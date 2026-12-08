@@ -268,11 +268,11 @@ class SniperPipeline:
                 logger.debug("Ad [%s] rejected by detail filter: %s", listing.id, detail_reason)
                 continue
 
-            # 3. Compare asking price against sold-only historical median
+            # 3. Compare asking price strictly against sold-only median for exact phone_key
             phone_key = listing.phone_key or listing.heading
             historical_median = self.storage.get_historical_median_price(
                 phone_key=phone_key,
-                fallback_model=listing.model_name or self.config.search.model_name,
+                fallback_model=None,
                 min_price=self.config.filter.min_price,
                 min_samples=self.config.storage.min_sold_samples,
             )
@@ -367,7 +367,7 @@ class SniperPipeline:
         for deal in unnotified:
             median = self.storage.get_historical_median_price(
                 deal.phone_key or deal.heading,
-                fallback_model=deal.model_name or self.config.search.model_name,
+                fallback_model=None,
                 min_price=self.config.filter.min_price,
                 min_samples=self.config.storage.min_sold_samples,
             ) or (deal.price or 0)

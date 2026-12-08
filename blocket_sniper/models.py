@@ -58,7 +58,7 @@ class Listing:
                 storage = "2TB"
 
         # 2. Determine normalized model
-        # Check specific variants first (Pro Max, Pro, Plus, Mini)
+        # Check specific variants first (Pro Max, Pro, Plus, Mini, Air)
         model = ""
         for gen in ["17", "16", "15", "14", "13", "12", "11", "x", "xr", "xs", "se"]:
             if f"iphone {gen}" in clean or f"iphone{gen}" in clean or (f" {gen} " in f" {clean} " and "iphone" in clean):
@@ -71,9 +71,15 @@ class Listing:
                     model = f"iPhone {gen_name} Plus"
                 elif "mini" in clean:
                     model = f"iPhone {gen_name} Mini"
+                elif re.search(r"(?:\b|\d)air\b", clean):
+                    model = f"iPhone {gen_name} Air"
                 else:
                     model = f"iPhone {gen_name}"
                 break
+
+        # Handle "iPhone Air" listings that omit "17" in the heading
+        if not model and re.search(r"\biphone\s*air\b", clean):
+            model = "iPhone 17 Air"
 
         if not model and model_hint:
             model = model_hint

@@ -11,20 +11,20 @@ from typing import Dict, Optional, Set
 
 # Map human-readable iPhone model names to Blocket's mobile_model filter ID
 IPHONE_MODEL_MAP: Dict[str, str] = {
-    "iphone 11": "1",
     "iphone 12": "3",
     "iphone 13": "4",
     "iphone 14": "5",
     "iphone 15": "6",
     "iphone 16": "7",
+    "iphone 17": "3066",
     "iphone se": "2",
     # Short forms
-    "11": "1",
     "12": "3",
     "13": "4",
     "14": "5",
     "15": "6",
     "16": "7",
+    "17": "3066",
     "se": "2",
 }
 
