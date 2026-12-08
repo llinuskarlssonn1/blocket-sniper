@@ -5,6 +5,7 @@ Handles browser fingerprint spoofing via curl_cffi and robust HTML/JSON descript
 
 import html
 import logging
+import random
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -43,6 +44,7 @@ class BlocketIngestor:
         category: Optional[str] = None,
         model: Optional[str] = None,
         query: Optional[str] = None,
+        locations: Optional[List[str]] = None,
         page: int = 1,
         retries: Optional[int] = None,
     ) -> Tuple[List[Dict[str, Any]], int, int]:
@@ -67,6 +69,13 @@ class BlocketIngestor:
         selected_query = query or self.search_config.query
         if selected_query:
             params["q"] = selected_query
+
+        # Region/municipality filter if provided (e.g. Göteborg + Halland)
+        selected_locations = (
+            locations if locations is not None else self.search_config.locations
+        )
+        if selected_locations:
+            params["location"] = list(selected_locations)
 
         max_retries = retries if retries is not None else self.search_config.retries
         self.last_page_error = False
@@ -120,6 +129,7 @@ class BlocketIngestor:
         category: Optional[str] = None,
         model: Optional[str] = None,
         query: Optional[str] = None,
+        locations: Optional[List[str]] = None,
         max_pages: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
@@ -139,6 +149,7 @@ class BlocketIngestor:
                 category=category,
                 model=model,
                 query=query,
+                locations=locations,
                 page=page,
             )
 
@@ -155,11 +166,21 @@ class BlocketIngestor:
                 break
 
             page += 1
-            # Polite pause between pages
-            time.sleep(self.client_config.delay_between_requests)
+            # Polite randomized pause between pages
+            self.sleep_between_requests()
 
         logger.info("Completed search fetch. Retrieved %d total ads.", len(all_docs))
         return all_docs
+
+    def sleep_between_requests(self) -> float:
+        """Sleep a randomized polite interval between requests (no-op if base delay <= 0)."""
+        min_delay = self.client_config.delay_between_requests
+        if min_delay <= 0:
+            return 0.0
+        max_delay = max(min_delay, self.client_config.delay_between_requests_max)
+        delay = random.uniform(min_delay, max_delay) if max_delay > min_delay else min_delay
+        time.sleep(delay)
+        return delay
 
     def fetch_ad_description(self, ad_id: str, url: Optional[str] = None) -> str:
         """

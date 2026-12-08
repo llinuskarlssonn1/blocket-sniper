@@ -7,7 +7,6 @@ and robust Discord notifications.
 
 import json
 import logging
-import time
 from typing import Any, Dict, List, Optional, Set
 
 from blocket_sniper.ai_evaluator import GeminiEvaluator
@@ -78,15 +77,13 @@ class SniperPipeline:
             category=self.config.search.category,
             model=self.config.search.model,
             query=self.config.search.query,
+            locations=self.config.search.locations,
             max_pages=self.config.search.max_pages,
         )
 
         if not raw_docs:
             logger.warning("No listings returned from Blocket search endpoint; skipping sold detection.")
-            stats = self.storage.get_market_statistics(
-                model_or_key=self.config.search.model_name,
-                min_price=self.config.filter.min_price,
-            )
+            stats = self._get_market_stats()
             return {
                 "fetched_count": 0,
                 "new_count": 0,
@@ -164,7 +161,7 @@ class SniperPipeline:
                     passes_det, _ = self.filter.evaluate_detail_listing(candidate)
                     candidate.passed_filter = passes_det
                     self.storage.update_ad_details(candidate.id, desc, passes_det)
-                    time.sleep(self.config.client.delay_between_requests)
+                    self.ingestor.sleep_between_requests()
 
         # Step 5: 2-cycle miss protection for sold detection (guarded against partial scrapes)
         if not getattr(self.ingestor, "last_fetch_complete", True):
@@ -188,10 +185,7 @@ class SniperPipeline:
                     price_str,
                 )
 
-        stats = self.storage.get_market_statistics(
-            model_or_key=self.config.search.model_name,
-            min_price=self.config.filter.min_price,
-        )
+        stats = self._get_market_stats()
 
         logger.info(
             "Market Baseline for %s: %d total tracked, %d active, %d sold, %d expired, sold median: %s SEK.",
@@ -258,7 +252,7 @@ class SniperPipeline:
                 listing.description = self.ingestor.fetch_ad_description(
                     listing.id, url=listing.url
                 )
-                time.sleep(self.config.client.delay_between_requests)
+                self.ingestor.sleep_between_requests()
 
             passes_detail, detail_reason = self.filter.evaluate_detail_listing(listing)
             self.storage.update_ad_details(listing.id, listing.description, passes_detail)
@@ -270,12 +264,7 @@ class SniperPipeline:
 
             # 3. Compare asking price strictly against sold-only median for exact phone_key
             phone_key = listing.phone_key or listing.heading
-            historical_median = self.storage.get_historical_median_price(
-                phone_key=phone_key,
-                fallback_model=None,
-                min_price=self.config.filter.min_price,
-                min_samples=self.config.storage.min_sold_samples,
-            )
+            historical_median = self._get_sold_median(phone_key)
 
             if not historical_median or listing.price is None:
                 logger.debug(
@@ -365,12 +354,7 @@ class SniperPipeline:
 
         logger.info("Retrying Discord notifications for %d unnotified deal(s)...", len(unnotified))
         for deal in unnotified:
-            median = self.storage.get_historical_median_price(
-                deal.phone_key or deal.heading,
-                fallback_model=None,
-                min_price=self.config.filter.min_price,
-                min_samples=self.config.storage.min_sold_samples,
-            ) or (deal.price or 0)
+            median = self._get_sold_median(deal.phone_key or deal.heading) or (deal.price or 0)
 
             discount_pct = 0.0
             if median > 0 and deal.price is not None:
@@ -386,6 +370,29 @@ class SniperPipeline:
             if sent:
                 self.storage.mark_discord_notified(deal.id)
                 logger.info("Retry succeeded for ad [%s].", deal.id)
+
+    def _get_market_stats(self) -> Dict[str, Any]:
+        """Retrieve market statistics using the configured rolling sold-price window."""
+        return self.storage.get_market_statistics(
+            model_or_key=self.config.search.model_name,
+            min_price=self.config.filter.min_price,
+            min_samples=self.config.storage.min_sold_samples,
+            window_days=self.config.storage.median_window_days,
+            max_samples=self.config.storage.median_max_samples,
+            fallback_days=self.config.storage.median_fallback_days,
+        )
+
+    def _get_sold_median(self, phone_key: str) -> Optional[float]:
+        """Retrieve rolling sold-only median price for an exact phone_key."""
+        return self.storage.get_historical_median_price(
+            phone_key=phone_key,
+            fallback_model=None,
+            min_price=self.config.filter.min_price,
+            min_samples=self.config.storage.min_sold_samples,
+            window_days=self.config.storage.median_window_days,
+            max_samples=self.config.storage.median_max_samples,
+            fallback_days=self.config.storage.median_fallback_days,
+        )
 
     def run_cycle(self) -> List[Listing]:
         """

@@ -8,7 +8,7 @@ import json
 import logging
 import sqlite3
 import statistics
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from blocket_sniper.filters import DeterministicFilter
 from blocket_sniper.models import Listing
@@ -106,6 +106,9 @@ class StorageManager:
             )
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_listings_notified ON listings(notified_discord)"
+            )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_listings_sold_at ON listings(sold_or_expired_at)"
             )
 
     def expire_old_listings(self, ttl_days: int = 30) -> int:
@@ -448,6 +451,7 @@ class StorageManager:
     def _filter_valid_sold_prices(
         rows: Iterable[sqlite3.Row],
         min_price: int,
+        max_samples: Optional[int] = None,
     ) -> List[int]:
         """Keep sold prices that meet min_price and deterministic title/summary quality checks."""
         valid: List[int] = []
@@ -459,7 +463,71 @@ class StorageManager:
             if not DeterministicFilter.passes_summary_check(heading, price, min_price=min_price):
                 continue
             valid.append(int(price))
+            if max_samples is not None and len(valid) >= max_samples:
+                break
         return valid
+
+    def _fetch_sold_prices(
+        self,
+        where_sql: str,
+        params: Sequence[Any],
+        min_price: int,
+        days_window: Optional[int],
+        max_samples: Optional[int],
+    ) -> List[int]:
+        """Fetch valid sold prices newest-first, optionally restricted by age and count."""
+        sql = (
+            "SELECT heading, last_known_price FROM listings "
+            f"WHERE {where_sql} "
+            "AND status = 'sold' "
+            "AND last_known_price >= ? "
+            "AND (passed_filter IS NULL OR passed_filter = 1)"
+        )
+        query_params: List[Any] = [*params, min_price]
+
+        if days_window is not None:
+            sql += " AND COALESCE(sold_or_expired_at, last_seen) >= datetime('now', '-' || ? || ' days')"
+            query_params.append(days_window)
+
+        sql += " ORDER BY COALESCE(sold_or_expired_at, last_seen) DESC, rowid DESC"
+        rows = self.conn.execute(sql, query_params).fetchall()
+        return self._filter_valid_sold_prices(rows, min_price, max_samples=max_samples)
+
+    def _get_rolling_sold_prices(
+        self,
+        where_sql: str,
+        params: Sequence[Any],
+        min_price: int,
+        min_samples: int,
+        window_days: Optional[int],
+        max_samples: Optional[int],
+        fallback_days: Optional[int],
+    ) -> List[int]:
+        """
+        Return valid sold prices from the primary rolling window, extending to
+        fallback_days (capped at min_samples) only when the primary window lacks data.
+        """
+        prices = self._fetch_sold_prices(
+            where_sql=where_sql,
+            params=params,
+            min_price=min_price,
+            days_window=window_days,
+            max_samples=max_samples,
+        )
+        if len(prices) >= min_samples or window_days is None:
+            return prices
+
+        if fallback_days is not None and fallback_days > window_days:
+            fallback_cap = min_samples if max_samples is None else min(min_samples, max_samples)
+            return self._fetch_sold_prices(
+                where_sql=where_sql,
+                params=params,
+                min_price=min_price,
+                days_window=fallback_days,
+                max_samples=fallback_cap,
+            )
+
+        return prices
 
     def get_historical_median_price(
         self,
@@ -467,42 +535,41 @@ class StorageManager:
         fallback_model: Optional[str] = None,
         min_price: int = 1500,
         min_samples: int = 5,
+        window_days: Optional[int] = 60,
+        max_samples: Optional[int] = 25,
+        fallback_days: Optional[int] = 120,
     ) -> Optional[float]:
         """
-        Calculate historical median price strictly from sold listings (status = 'sold').
+        Calculate historical median price strictly from recent sold listings (status = 'sold').
         Excludes defective/junk ads (below min_price, failed deterministic filter, or
-        failing summary checks). Requires at least `min_samples` sold listings for
-        `phone_key`, falling back to `fallback_model` if needed, or None if insufficient.
+        failing summary checks). Uses a rolling window (`window_days`, capped at `max_samples`
+        newest sales), extending to `fallback_days` only if fewer than `min_samples` exist.
         """
         # 1. Try exact phone_key match (sold only, not failed filter)
-        rows = self.conn.execute(
-            """
-            SELECT heading, last_known_price FROM listings
-            WHERE status = 'sold'
-              AND phone_key = ?
-              AND last_known_price >= ?
-              AND (passed_filter IS NULL OR passed_filter = 1)
-            """,
-            (phone_key, min_price),
-        ).fetchall()
-        prices = self._filter_valid_sold_prices(rows, min_price)
+        prices = self._get_rolling_sold_prices(
+            where_sql="phone_key = ?",
+            params=(phone_key,),
+            min_price=min_price,
+            min_samples=min_samples,
+            window_days=window_days,
+            max_samples=max_samples,
+            fallback_days=fallback_days,
+        )
 
         if len(prices) >= min_samples:
             return float(statistics.median(prices))
 
         # 2. Fallback to broader model_name sold median if phone_key lacked enough samples
         if fallback_model:
-            fallback_rows = self.conn.execute(
-                """
-                SELECT heading, last_known_price FROM listings
-                WHERE status = 'sold'
-                  AND (model = ? OR phone_key LIKE ?)
-                  AND last_known_price >= ?
-                  AND (passed_filter IS NULL OR passed_filter = 1)
-                """,
-                (fallback_model, f"%{fallback_model}%", min_price),
-            ).fetchall()
-            fallback_prices = self._filter_valid_sold_prices(fallback_rows, min_price)
+            fallback_prices = self._get_rolling_sold_prices(
+                where_sql="(model = ? OR phone_key LIKE ?)",
+                params=(fallback_model, f"%{fallback_model}%"),
+                min_price=min_price,
+                min_samples=min_samples,
+                window_days=window_days,
+                max_samples=max_samples,
+                fallback_days=fallback_days,
+            )
             if len(fallback_prices) >= min_samples:
                 return float(statistics.median(fallback_prices))
 
@@ -512,10 +579,14 @@ class StorageManager:
         self,
         model_or_key: Optional[str] = None,
         min_price: int = 1500,
+        min_samples: int = 5,
+        window_days: Optional[int] = 60,
+        max_samples: Optional[int] = 25,
+        fallback_days: Optional[int] = 120,
     ) -> Dict[str, Any]:
         """
         Retrieve market summary statistics: counts by lifecycle state and
-        sold-only historical median/min/max prices (excluding defective/expired/active ads).
+        sold-only rolling median/min/max prices (excluding defective/expired/active ads).
         """
         where_clauses = ["1=1"]
         params: List[Any] = []
@@ -539,18 +610,16 @@ class StorageManager:
             params,
         ).fetchone()
 
-        # Price baseline metrics strictly from clean sold listings
-        sold_rows = self.conn.execute(
-            f"""
-            SELECT heading, last_known_price FROM listings
-            WHERE {where_sql}
-              AND status = 'sold'
-              AND last_known_price >= ?
-              AND (passed_filter IS NULL OR passed_filter = 1)
-            """,
-            [*params, min_price],
-        ).fetchall()
-        prices = self._filter_valid_sold_prices(sold_rows, min_price)
+        # Price baseline metrics strictly from recent clean sold listings
+        prices = self._get_rolling_sold_prices(
+            where_sql=where_sql,
+            params=params,
+            min_price=min_price,
+            min_samples=min_samples,
+            window_days=window_days,
+            max_samples=max_samples,
+            fallback_days=fallback_days,
+        )
 
         if model_or_key:
             price_drops = self.conn.execute(

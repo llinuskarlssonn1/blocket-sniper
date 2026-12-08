@@ -6,7 +6,7 @@ database settings, Gemini AI deal evaluation, and Discord webhook notifications.
 
 from dataclasses import dataclass, field
 import os
-from typing import Dict, Optional, Set
+from typing import Dict, List, Optional, Set
 
 
 # Map human-readable iPhone model names to Blocket's mobile_model filter ID
@@ -37,6 +37,11 @@ class StorageConfig:
     ttl_days: int = 30
     # Minimum number of sold samples required to trust a phone_key or model median.
     min_sold_samples: int = 5
+    # Rolling time window (days) and sample cap to keep sold medians fresh.
+    median_window_days: int = 60
+    median_max_samples: int = 25
+    # Extended window (days) used only when primary window has fewer than min_sold_samples.
+    median_fallback_days: int = 120
 
 
 @dataclass
@@ -89,6 +94,10 @@ class SearchConfig:
     model: str = "6"
     model_name: str = "iPhone 15"
     query: Optional[str] = None       # Optional free-text search (q param)
+    # Blocket location filter codes: Göteborg ('1.300014.311480') and Halland ('0.300013')
+    locations: List[str] = field(
+        default_factory=lambda: ["1.300014.311480", "0.300013"]
+    )
     max_pages: int = 5                # Number of search pages to paginate through
     retries: int = 3
 
@@ -123,7 +132,8 @@ class ClientConfig:
     """Synchronous network settings and browser impersonation."""
     search_timeout: float = 10.0
     detail_timeout: float = 8.0
-    delay_between_requests: float = 0.5  # Polite delay between requests
+    delay_between_requests: float = 1.0      # Minimum polite delay between requests (seconds)
+    delay_between_requests_max: float = 2.0  # Upper bound for randomized delay (seconds)
     impersonate_profile: str = "chrome110"
 
     headers: Dict[str, str] = field(

@@ -132,6 +132,10 @@ def print_stats(pipeline: SniperPipeline, model_name: str) -> None:
     stats = pipeline.storage.get_market_statistics(
         model_or_key=model_name,
         min_price=pipeline.config.filter.min_price,
+        min_samples=pipeline.config.storage.min_sold_samples,
+        window_days=pipeline.config.storage.median_window_days,
+        max_samples=pipeline.config.storage.median_max_samples,
+        fallback_days=pipeline.config.storage.median_fallback_days,
     )
     print("\n" + "=" * 70)
     print(f"  MARKET ANALYTICS FOR: {model_name}")

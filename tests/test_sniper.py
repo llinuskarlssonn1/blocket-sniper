@@ -357,6 +357,92 @@ class TestStorageManager(unittest.TestCase):
         # Sold prices: [4000, 4100, 4200, 4400, 4600] -> median 4200.0 (not 4400.0 if 5200 were used)
         self.assertEqual(self.storage.get_historical_median_price("iPhone 13 128GB", min_samples=5), 4200.0)
 
+    def test_rolling_median_window_cap_and_fallback(self):
+        # Insert 3 older sales (80 days ago), 5 recent sales (5 days ago),
+        # 1 newer defective sale (should be skipped without stealing a sample slot),
+        # and 2 very stale sales (150 days ago, outside fallback_days=120).
+        old_ads = [
+            Listing(id=f"old{i}", heading="iPhone 15 128GB", price=6000 + i * 100, model_name="iPhone 15", phone_key="iPhone 15 128GB")
+            for i in range(3)
+        ]
+        stale_ads = [
+            Listing(id=f"stale{i}", heading="iPhone 15 128GB", price=8000, model_name="iPhone 15", phone_key="iPhone 15 128GB")
+            for i in range(2)
+        ]
+        recent_ads = [
+            Listing(id=f"rec{i}", heading="iPhone 15 128GB", price=p, model_name="iPhone 15", phone_key="iPhone 15 128GB")
+            for i, p in enumerate([4400, 4500, 4600, 4700, 4800])
+        ]
+        recent_junk = Listing(
+            id="junk_recent",
+            heading="iPhone 15 128GB kartong",
+            price=2000,
+            model_name="iPhone 15",
+            phone_key="iPhone 15 128GB",
+        )
+        keeper = Listing(id="keep15", heading="iPhone 15 128GB", price=4900, model_name="iPhone 15", phone_key="iPhone 15 128GB")
+
+        all_ads = stale_ads + old_ads + recent_ads + [recent_junk, keeper]
+        self.storage.sync_active_listings(all_ads)
+        self.storage.mark_disappeared_as_sold({"keep15"}, model_name="iPhone 15", min_fetch_ratio=0.0)
+        self.storage.mark_disappeared_as_sold({"keep15"}, model_name="iPhone 15", min_fetch_ratio=0.0)
+
+        with self.storage.conn:
+            self.storage.conn.execute(
+                "UPDATE listings SET sold_or_expired_at = datetime('now', '-150 days') WHERE ad_id LIKE 'stale%'"
+            )
+            self.storage.conn.execute(
+                "UPDATE listings SET sold_or_expired_at = datetime('now', '-70 days') WHERE ad_id LIKE 'old%'"
+            )
+            self.storage.conn.execute(
+                "UPDATE listings SET sold_or_expired_at = datetime('now', '-5 days') WHERE ad_id LIKE 'rec%'"
+            )
+            self.storage.conn.execute(
+                "UPDATE listings SET sold_or_expired_at = datetime('now', '-1 days') WHERE ad_id = 'junk_recent'"
+            )
+
+        # Primary window (60d) has 5 clean recent sales -> ignores 80d and 150d sales -> median 4600.0
+        median_recent = self.storage.get_historical_median_price(
+            "iPhone 15 128GB", min_samples=5, window_days=60, max_samples=5, fallback_days=120
+        )
+        self.assertEqual(median_recent, 4600.0)
+
+        # Stats uses the exact same rolling window and sample cap
+        stats = self.storage.get_market_statistics(
+            "iPhone 15 128GB", min_samples=5, window_days=60, max_samples=5, fallback_days=120
+        )
+        self.assertEqual(stats["median_price"], 4600.0)
+        self.assertEqual(stats["sample_size"], 5)
+
+        # If max_samples=3, only the 3 newest clean sales ([4600, 4700, 4800]) are used (median 4700.0)
+        median_capped = self.storage.get_historical_median_price(
+            "iPhone 15 128GB", min_samples=3, window_days=60, max_samples=3, fallback_days=120
+        )
+        self.assertEqual(median_capped, 4700.0)
+
+        # If 3 recent ads are pushed back to 85d, only 2 clean sales remain in 60d -> extends to 120d
+        # taking the 5 newest clean sales within 120d: [4700, 4800, 6200, 6100, 6000] -> median 6000.0
+        # (85d and 150d older sales are excluded)
+        with self.storage.conn:
+            self.storage.conn.execute(
+                "UPDATE listings SET sold_or_expired_at = datetime('now', '-85 days') WHERE ad_id IN ('rec0', 'rec1', 'rec2')"
+            )
+        median_fallback = self.storage.get_historical_median_price(
+            "iPhone 15 128GB", min_samples=5, window_days=60, max_samples=25, fallback_days=120
+        )
+        self.assertEqual(median_fallback, 6000.0)
+
+        # If no sales exist within fallback_days=120, return None rather than using 150d stale prices
+        with self.storage.conn:
+            self.storage.conn.execute(
+                "UPDATE listings SET sold_or_expired_at = datetime('now', '-150 days') WHERE ad_id LIKE 'rec%' OR ad_id LIKE 'old%'"
+            )
+        self.assertIsNone(
+            self.storage.get_historical_median_price(
+                "iPhone 15 128GB", min_samples=5, window_days=60, max_samples=25, fallback_days=120
+            )
+        )
+
     def test_wal_mode_and_legacy_schema_migration(self):
         legacy_db = os.path.join(self.test_dir, "legacy.db")
         conn = sqlite3.connect(legacy_db)
@@ -733,6 +819,50 @@ class TestCLIRunLoop(unittest.TestCase):
         ) as mock_sleep:
             cli_main.run_deal_finder(mock_pipeline, poll_interval=None, run_once=False)
             mock_sleep.assert_called_once_with(300.0)
+
+
+class TestLocationFilter(unittest.TestCase):
+    def test_default_locations_sent_to_search_api(self):
+        cfg = Config()
+        self.assertEqual(cfg.search.locations, ["1.300014.311480", "0.300013"])
+
+        ingestor = BlocketIngestor(search_config=cfg.search)
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "docs": [],
+            "metadata": {"paging": {"last": 1}, "result_size": {"match_count": 0}},
+        }
+
+        with patch.object(ingestor.session, "get", return_value=mock_resp) as mock_get:
+            ingestor.fetch_search_page(page=1)
+            mock_get.assert_called_once()
+            sent_params = mock_get.call_args[1]["params"]
+            self.assertEqual(sent_params["location"], ["1.300014.311480", "0.300013"])
+
+        ingestor.close()
+
+    def test_randomized_delay_between_requests(self):
+        cfg = Config()
+        self.assertEqual(cfg.client.delay_between_requests, 1.0)
+        self.assertEqual(cfg.client.delay_between_requests_max, 2.0)
+
+        ingestor = BlocketIngestor(client_config=cfg.client, search_config=cfg.search)
+        with patch("blocket_sniper.client.random.uniform", return_value=1.42) as mock_rand, patch(
+            "blocket_sniper.client.time.sleep"
+        ) as mock_sleep:
+            slept = ingestor.sleep_between_requests()
+            mock_rand.assert_called_once_with(1.0, 2.0)
+            mock_sleep.assert_called_once_with(1.42)
+            self.assertEqual(slept, 1.42)
+
+        # Disabled when delay_between_requests <= 0
+        cfg.client.delay_between_requests = 0
+        with patch("blocket_sniper.client.time.sleep") as mock_sleep:
+            self.assertEqual(ingestor.sleep_between_requests(), 0.0)
+            mock_sleep.assert_not_called()
+
+        ingestor.close()
 
 
 if __name__ == "__main__":
