@@ -10,12 +10,14 @@ import copy
 import logging
 from pathlib import Path
 import random
+import statistics
 import sys
 import time
 from typing import Optional
 
 from blocket_sniper.config import DEFAULT_CONFIG, Config, IPHONE_MODEL_MAP
 from blocket_sniper.pipeline import SniperPipeline
+from blocket_sniper.reports import get_variant_report_path, render_sold_comps_html
 
 
 def setup_logging(verbose: bool = False) -> None:
@@ -109,6 +111,8 @@ def run_deal_finder(pipeline: SniperPipeline, poll_interval: Optional[int] = Non
                 print(f"    Asking Price:  {price_str}")
                 print(f"    Device Key:    {item.phone_key or 'Standard'}")
                 print(f"    Blocket URL:   {item.url}")
+                if item.phone_key:
+                    print(f"    Compare Comps: python main.py sold --model \"{item.phone_key}\"")
                 if item.ai_reason:
                     print(f"    AI Evaluation: {item.ai_reason}")
         else:
@@ -154,6 +158,109 @@ def print_stats(pipeline: SniperPipeline, model_name: str) -> None:
     print("=" * 70 + "\n")
 
 
+def print_sold_comps(
+    pipeline: SniperPipeline,
+    model_input: Optional[str],
+    write_html: bool = False,
+) -> None:
+    """Display the exact sold listings that count toward a phone_key's rolling median."""
+    min_price = pipeline.config.filter.min_price
+    min_samples = pipeline.config.storage.min_sold_samples
+    window_days = pipeline.config.storage.median_window_days
+    max_samples = pipeline.config.storage.median_max_samples
+    fallback_days = pipeline.config.storage.median_fallback_days
+
+    resolved_key = (
+        pipeline.storage.resolve_sold_phone_key(model_input)
+        if model_input
+        else None
+    )
+
+    if resolved_key:
+        comps = pipeline.storage.get_sold_baseline_listings(
+            phone_key=resolved_key,
+            min_price=min_price,
+            min_samples=min_samples,
+            window_days=window_days,
+            max_samples=max_samples,
+            fallback_days=fallback_days,
+        )
+        prices = [c["price"] for c in comps]
+        median_price = float(statistics.median(prices)) if prices else None
+
+        print("\n" + "=" * 70)
+        print(f"  SOLD BASELINE COMPS FOR: {resolved_key}")
+        print("=" * 70)
+        if comps:
+            status_note = "READY" if len(comps) >= min_samples else f"NEEDS {min_samples - len(comps)} MORE FOR DEAL-FINDER"
+            print(f"  Counted Sold Listings: {len(comps)} ({status_note})")
+            print(f"  Rolling Median Price:  {median_price:,.0f} SEK (range {min(prices):,} - {max(prices):,} SEK)".replace(",", " "))
+            print("-" * 70)
+            for idx, comp in enumerate(comps, start=1):
+                price_str = f"{comp['price']:,} SEK".replace(",", " ")
+                drop_note = ""
+                if comp.get("initial_price") and comp["initial_price"] > comp["price"]:
+                    drop_note = f" (dropped from {comp['initial_price']:,} SEK)".replace(",", " ")
+                print(f"\n  [{idx}] [{comp['id']}] {comp['heading']}")
+                print(f"      Sold Price:  {price_str}{drop_note}")
+                print(f"      Sold At:     {comp.get('sold_at') or 'Unknown'} | Location: {comp.get('location') or 'Unknown'}")
+                print(f"      URL:         {comp.get('url')}")
+                desc = (comp.get("description") or "").strip()
+                if desc:
+                    indented = "\n                   ".join(desc.splitlines())
+                    print(f"      Description: {indented}")
+                else:
+                    print("      Description: (not fetched)")
+                photos = comp.get("image_urls") or []
+                if photos:
+                    print(f"      Photos ({len(photos)}):")
+                    for photo_url in photos:
+                        print(f"        - {photo_url}")
+                else:
+                    print("      Photos:      (none stored)")
+
+            if write_html:
+                reports_root = Path(pipeline.config.storage.reports_dir or "reports")
+                out_path = render_sold_comps_html(
+                    resolved_key,
+                    comps,
+                    median_price if len(comps) >= min_samples else None,
+                    get_variant_report_path(reports_root, resolved_key),
+                    min_samples=min_samples,
+                )
+                print(f"\n  HTML comparison saved: {out_path.resolve().as_uri()}")
+        else:
+            print("  No valid sold listings in the rolling median window.")
+        print("=" * 70 + "\n")
+        return
+
+    # Broad family (e.g. "iPhone 16") or no --model -> print per-variant breakdown
+    variants = pipeline.storage.get_sold_variants_summary(
+        model_filter=model_input,
+        min_price=min_price,
+        min_samples=min_samples,
+        window_days=window_days,
+        max_samples=max_samples,
+        fallback_days=fallback_days,
+    )
+    title = f"SOLD VARIANTS MATCHING: {model_input}" if model_input else "ALL SOLD VARIANTS IN ROLLING BASELINE"
+    print("\n" + "=" * 70)
+    print(f"  {title}")
+    print("=" * 70)
+    if not variants:
+        print("  No sold listings found matching that filter.")
+    else:
+        for v in variants:
+            status = "READY" if v["ready"] else f"{v['count']}/{min_samples}"
+            med = f"{v['median_price']:,.0f} SEK".replace(",", " ")
+            rng = f"{v['min_price']:,}-{v['max_price']:,}".replace(",", " ")
+            print(f"  {v['phone_key']:<26} n={v['count']:<3} [{status:<5}]  median: {med:<10} ({rng})")
+        print("\n  Inspect descriptions & photos for one exact variant with:")
+        print(f"    python main.py sold --model \"{variants[0]['phone_key']}\"")
+        print(f"    python main.py sold --model \"{variants[0]['phone_key']}\" --html")
+    print("=" * 70 + "\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -173,7 +280,14 @@ Examples:
   # 4. View current market statistics from the database
   python main.py stats --model "iPhone 13"
 
-  # 5. Prune database of ads older than 30 days
+  # 5. Inspect sold listings (descriptions & photos) counting toward a variant's median
+  python main.py sold --model "iPhone 16 Pro 128GB"
+  python main.py sold --model "iPhone 16 Pro 128GB" --html
+
+  # 6. Re-evaluate stored listings against updated filter rules
+  python main.py refilter
+
+  # 7. Prune database of ads older than 30 days
   python main.py cleanup --ttl-days 30
         """,
     )
@@ -181,8 +295,8 @@ Examples:
     parser.add_argument(
         "subcommand",
         nargs="?",
-        choices=["gather", "find-deals", "stats", "cleanup"],
-        help="Command to run: 'gather' (baseline data), 'find-deals' (deal sniper), 'stats', or 'cleanup'.",
+        choices=["gather", "find-deals", "stats", "sold", "refilter", "cleanup"],
+        help="Command to run: 'gather', 'find-deals', 'stats', 'sold', 'refilter', or 'cleanup'.",
     )
 
     parser.add_argument(
@@ -256,6 +370,12 @@ Examples:
     )
 
     parser.add_argument(
+        "--html",
+        action="store_true",
+        help="Export sold baseline comps (descriptions & photos) to an HTML file in reports/.",
+    )
+
+    parser.add_argument(
         "--reset-db",
         action="store_true",
         help="Delete the local SQLite database and exit.",
@@ -314,11 +434,31 @@ def main() -> None:
         if active_mode == "cleanup":
             print(f"Enforcing TTL cleanup for ads older than {config.storage.ttl_days} days...")
             deleted = pipeline.storage.cleanup_ttl(config.storage.ttl_days)
+            pipeline.sync_reports()
             print(f"Cleanup complete. Pruned {deleted} expired records.")
             return
 
         if active_mode == "stats":
             print_stats(pipeline, config.search.model_name)
+            return
+
+        if active_mode == "sold":
+            print_sold_comps(
+                pipeline,
+                config.search.model_name if args.model else None,
+                write_html=args.html,
+            )
+            return
+
+        if active_mode == "refilter":
+            res = pipeline.storage.refilter_listings(pipeline.filter)
+            rep = pipeline.sync_reports()
+            print(
+                f"Refilter complete: checked {res['total_checked']} ads "
+                f"(+{res['newly_passed']} passed, {res['newly_failed']} failed, "
+                f"{res['keys_updated']} keys updated). "
+                f"Synced {rep['variants']} report(s)."
+            )
             return
 
         print_banner(active_mode, config.search.model_name)

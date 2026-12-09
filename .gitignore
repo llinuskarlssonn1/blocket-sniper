@@ -4,6 +4,9 @@
 *.db-wal
 *.db-shm
 
+# Generated HTML comparison reports
+reports/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

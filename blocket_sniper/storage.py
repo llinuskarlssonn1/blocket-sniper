@@ -55,6 +55,7 @@ class StorageManager:
                     sold_or_expired_at TIMESTAMP,
                     url TEXT,
                     description TEXT,
+                    image_urls TEXT,
                     passed_filter INTEGER DEFAULT NULL,
                     is_deal INTEGER DEFAULT NULL,
                     ai_evaluation TEXT,
@@ -73,6 +74,11 @@ class StorageManager:
                     "ALTER TABLE listings ADD COLUMN missed_cycles INTEGER NOT NULL DEFAULT 0"
                 )
                 logger.info("Migrated listings table: added missed_cycles column.")
+            if "image_urls" not in existing_cols:
+                self.conn.execute(
+                    "ALTER TABLE listings ADD COLUMN image_urls TEXT"
+                )
+                logger.info("Migrated listings table: added image_urls column.")
 
             # Price change history log
             self.conn.execute(
@@ -164,7 +170,7 @@ class StorageManager:
                 cursor = self.conn.execute(
                     """
                     SELECT ad_id, current_price, last_known_price, status,
-                           description, passed_filter, is_deal, notified_discord
+                           description, image_urls, passed_filter, is_deal, notified_discord
                     FROM listings WHERE ad_id = ?
                     """,
                     (item.id,),
@@ -177,14 +183,15 @@ class StorageManager:
                         if item.passed_filter is None
                         else (1 if item.passed_filter else 0)
                     )
+                    image_urls_json = json.dumps(item.image_urls) if item.image_urls else None
                     self.conn.execute(
                         """
                         INSERT INTO listings (
                             ad_id, heading, location, model, memory, phone_key,
                             initial_price, current_price, last_known_price,
                             status, missed_cycles, first_seen, last_seen, url,
-                            description, passed_filter
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?, ?, ?)
+                            description, image_urls, passed_filter
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?, ?, ?, ?)
                         """,
                         (
                             item.id,
@@ -198,6 +205,7 @@ class StorageManager:
                             item.price,
                             item.url,
                             item.description,
+                            image_urls_json,
                             passed_val,
                         ),
                     )
@@ -220,6 +228,13 @@ class StorageManager:
                     # Hydrate cached DB details onto the in-memory Listing
                     if row["description"] and not item.description:
                         item.description = row["description"]
+                    if not item.image_urls and row["image_urls"]:
+                        item.image_urls = self._parse_image_urls(row["image_urls"])
+                    elif item.image_urls and not row["image_urls"]:
+                        self.conn.execute(
+                            "UPDATE listings SET image_urls = ? WHERE ad_id = ?",
+                            (json.dumps(item.image_urls), item.id),
+                        )
                     if row["passed_filter"] is not None:
                         item.passed_filter = bool(row["passed_filter"])
                     if row["is_deal"] is not None:
@@ -448,13 +463,26 @@ class StorageManager:
         return deleted_count
 
     @staticmethod
-    def _filter_valid_sold_prices(
+    def _parse_image_urls(raw_json: Optional[str]) -> List[str]:
+        """Safely decode JSON-encoded image URLs stored in SQLite."""
+        if not raw_json:
+            return []
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, list):
+                return [str(u) for u in parsed if u]
+        except Exception:
+            pass
+        return []
+
+    @staticmethod
+    def _filter_valid_sold_rows(
         rows: Iterable[sqlite3.Row],
         min_price: int,
         max_samples: Optional[int] = None,
-    ) -> List[int]:
-        """Keep sold prices that meet min_price and deterministic title/summary quality checks."""
-        valid: List[int] = []
+    ) -> List[sqlite3.Row]:
+        """Keep sold rows that meet min_price and deterministic title/summary quality checks."""
+        valid: List[sqlite3.Row] = []
         for row in rows:
             price = row["last_known_price"]
             heading = row["heading"]
@@ -462,22 +490,38 @@ class StorageManager:
                 continue
             if not DeterministicFilter.passes_summary_check(heading, price, min_price=min_price):
                 continue
-            valid.append(int(price))
+            valid.append(row)
             if max_samples is not None and len(valid) >= max_samples:
                 break
         return valid
 
-    def _fetch_sold_prices(
+    @classmethod
+    def _filter_valid_sold_prices(
+        cls,
+        rows: Iterable[sqlite3.Row],
+        min_price: int,
+        max_samples: Optional[int] = None,
+    ) -> List[int]:
+        """Keep sold prices that meet min_price and deterministic title/summary quality checks."""
+        return [
+            int(row["last_known_price"])
+            for row in cls._filter_valid_sold_rows(rows, min_price, max_samples=max_samples)
+        ]
+
+    def _fetch_sold_rows(
         self,
         where_sql: str,
         params: Sequence[Any],
         min_price: int,
         days_window: Optional[int],
         max_samples: Optional[int],
-    ) -> List[int]:
-        """Fetch valid sold prices newest-first, optionally restricted by age and count."""
+    ) -> List[sqlite3.Row]:
+        """Fetch valid sold rows newest-first, optionally restricted by age and count."""
         sql = (
-            "SELECT heading, last_known_price FROM listings "
+            "SELECT ad_id, heading, location, model, memory, phone_key, "
+            "initial_price, last_known_price, url, description, image_urls, "
+            "first_seen, last_seen, sold_or_expired_at "
+            "FROM listings "
             f"WHERE {where_sql} "
             "AND status = 'sold' "
             "AND last_known_price >= ? "
@@ -491,7 +535,43 @@ class StorageManager:
 
         sql += " ORDER BY COALESCE(sold_or_expired_at, last_seen) DESC, rowid DESC"
         rows = self.conn.execute(sql, query_params).fetchall()
-        return self._filter_valid_sold_prices(rows, min_price, max_samples=max_samples)
+        return self._filter_valid_sold_rows(rows, min_price, max_samples=max_samples)
+
+    def _get_rolling_sold_rows(
+        self,
+        where_sql: str,
+        params: Sequence[Any],
+        min_price: int,
+        min_samples: int,
+        window_days: Optional[int],
+        max_samples: Optional[int],
+        fallback_days: Optional[int],
+    ) -> List[sqlite3.Row]:
+        """
+        Return valid sold rows from the primary rolling window, extending to
+        fallback_days (capped at min_samples) only when the primary window lacks data.
+        """
+        rows = self._fetch_sold_rows(
+            where_sql=where_sql,
+            params=params,
+            min_price=min_price,
+            days_window=window_days,
+            max_samples=max_samples,
+        )
+        if len(rows) >= min_samples or window_days is None:
+            return rows
+
+        if fallback_days is not None and fallback_days > window_days:
+            fallback_cap = min_samples if max_samples is None else min(min_samples, max_samples)
+            return self._fetch_sold_rows(
+                where_sql=where_sql,
+                params=params,
+                min_price=min_price,
+                days_window=fallback_days,
+                max_samples=fallback_cap,
+            )
+
+        return rows
 
     def _get_rolling_sold_prices(
         self,
@@ -503,31 +583,134 @@ class StorageManager:
         max_samples: Optional[int],
         fallback_days: Optional[int],
     ) -> List[int]:
-        """
-        Return valid sold prices from the primary rolling window, extending to
-        fallback_days (capped at min_samples) only when the primary window lacks data.
-        """
-        prices = self._fetch_sold_prices(
+        """Return valid sold prices from the rolling window."""
+        rows = self._get_rolling_sold_rows(
             where_sql=where_sql,
             params=params,
             min_price=min_price,
-            days_window=window_days,
+            min_samples=min_samples,
+            window_days=window_days,
             max_samples=max_samples,
+            fallback_days=fallback_days,
         )
-        if len(prices) >= min_samples or window_days is None:
-            return prices
+        return [int(row["last_known_price"]) for row in rows]
 
-        if fallback_days is not None and fallback_days > window_days:
-            fallback_cap = min_samples if max_samples is None else min(min_samples, max_samples)
-            return self._fetch_sold_prices(
-                where_sql=where_sql,
-                params=params,
+    def resolve_sold_phone_key(self, model_input: str) -> Optional[str]:
+        """Return the canonical phone_key if it matches a sold listing case-insensitively."""
+        row = self.conn.execute(
+            """
+            SELECT phone_key FROM listings
+            WHERE status = 'sold' AND LOWER(phone_key) = LOWER(?)
+            LIMIT 1
+            """,
+            (model_input.strip(),),
+        ).fetchone()
+        return row["phone_key"] if row else None
+
+    def get_sold_baseline_listings(
+        self,
+        phone_key: str,
+        min_price: int = 1500,
+        min_samples: int = 5,
+        window_days: Optional[int] = 60,
+        max_samples: Optional[int] = 25,
+        fallback_days: Optional[int] = 120,
+    ) -> List[Dict[str, Any]]:
+        """
+        Return the exact sold listings that count toward `get_historical_median_price`
+        for `phone_key`, ordered newest first, including descriptions and image URLs.
+        """
+        rows = self._get_rolling_sold_rows(
+            where_sql="phone_key = ?",
+            params=(phone_key,),
+            min_price=min_price,
+            min_samples=min_samples,
+            window_days=window_days,
+            max_samples=max_samples,
+            fallback_days=fallback_days,
+        )
+        return [
+            {
+                "id": row["ad_id"],
+                "heading": row["heading"],
+                "phone_key": row["phone_key"],
+                "price": int(row["last_known_price"]),
+                "initial_price": row["initial_price"],
+                "location": row["location"],
+                "url": row["url"],
+                "description": row["description"] or "",
+                "image_urls": self._parse_image_urls(row["image_urls"]),
+                "first_seen": row["first_seen"],
+                "last_seen": row["last_seen"],
+                "sold_at": row["sold_or_expired_at"] or row["last_seen"],
+            }
+            for row in rows
+        ]
+
+    def get_sold_variants_summary(
+        self,
+        model_filter: Optional[str] = None,
+        min_price: int = 1500,
+        min_samples: int = 5,
+        window_days: Optional[int] = 60,
+        max_samples: Optional[int] = 25,
+        fallback_days: Optional[int] = 120,
+    ) -> List[Dict[str, Any]]:
+        """
+        Summarize every `phone_key` with sold data using the rolling median baseline.
+        """
+        query = (
+            "SELECT DISTINCT phone_key FROM listings "
+            "WHERE status = 'sold' AND phone_key IS NOT NULL AND phone_key != ''"
+        )
+        params: List[Any] = []
+        if model_filter:
+            query += " AND (phone_key LIKE ? OR model LIKE ?)"
+            params.extend([f"%{model_filter}%", f"%{model_filter}%"])
+
+        key_rows = self.conn.execute(query, params).fetchall()
+        summaries: List[Dict[str, Any]] = []
+        for kr in key_rows:
+            pk = kr["phone_key"]
+            items = self.get_sold_baseline_listings(
+                phone_key=pk,
                 min_price=min_price,
-                days_window=fallback_days,
-                max_samples=fallback_cap,
+                min_samples=min_samples,
+                window_days=window_days,
+                max_samples=max_samples,
+                fallback_days=fallback_days,
             )
+            if not items:
+                continue
+            prices = [item["price"] for item in items]
+            summaries.append({
+                "phone_key": pk,
+                "count": len(items),
+                "ready": len(items) >= min_samples,
+                "median_price": float(statistics.median(prices)),
+                "min_price": min(prices),
+                "max_price": max(prices),
+            })
 
-        return prices
+        summaries.sort(key=lambda s: (-s["count"], s["phone_key"]))
+        return summaries
+
+    def get_active_variant_counts(self, min_price: int = 1500) -> Dict[str, int]:
+        """Return count of active non-rejected listings per `phone_key`."""
+        rows = self.conn.execute(
+            """
+            SELECT phone_key, COUNT(*) AS cnt
+            FROM listings
+            WHERE status = 'active'
+              AND phone_key IS NOT NULL
+              AND phone_key != ''
+              AND (last_known_price IS NULL OR last_known_price >= ?)
+              AND (passed_filter IS NULL OR passed_filter = 1)
+            GROUP BY phone_key
+            """,
+            (min_price,),
+        ).fetchall()
+        return {row["phone_key"]: int(row["cnt"]) for row in rows}
 
     def get_historical_median_price(
         self,
@@ -672,6 +855,80 @@ class StorageManager:
                 (ad_id,),
             )
 
+    def refilter_listings(
+        self,
+        filter_engine: DeterministicFilter,
+        refresh_phone_keys: bool = True,
+    ) -> Dict[str, int]:
+        """
+        Re-evaluate cached listings using the current deterministic filter rules and
+        optionally refresh heading-first model/storage keys.
+        """
+        rows = self.conn.execute(
+            """
+            SELECT ad_id, heading, last_known_price, current_price, model,
+                   memory, phone_key, description, passed_filter
+            FROM listings
+            """
+        ).fetchall()
+
+        stats = {
+            "total_checked": len(rows),
+            "newly_passed": 0,
+            "newly_failed": 0,
+            "keys_updated": 0,
+        }
+
+        with self.conn:
+            for row in rows:
+                price = row["current_price"] if row["current_price"] is not None else row["last_known_price"]
+                desc = (row["description"] or "").strip()
+                temp_listing = Listing(
+                    id=row["ad_id"],
+                    heading=row["heading"],
+                    price=price,
+                    description=desc,
+                )
+                ok_summary, _ = filter_engine.evaluate_summary_listing(temp_listing)
+
+                if not ok_summary:
+                    new_passed: Optional[int] = 0
+                elif desc:
+                    ok_detail, _ = filter_engine.evaluate_detail_listing(temp_listing)
+                    new_passed = 1 if ok_detail else 0
+                else:
+                    new_passed = None
+
+                old_passed = row["passed_filter"]
+                if new_passed != old_passed:
+                    if new_passed == 1:
+                        stats["newly_passed"] += 1
+                    elif new_passed == 0:
+                        stats["newly_failed"] += 1
+
+                new_model, new_memory, new_key = row["model"], row["memory"], row["phone_key"]
+                if refresh_phone_keys:
+                    parsed_model, parsed_mem, parsed_key = Listing.extract_model_and_memory(
+                        row["heading"],
+                        memory_doc=row["memory"],
+                        model_hint=row["model"],
+                    )
+                    if (parsed_model, parsed_mem, parsed_key) != (row["model"], row["memory"], row["phone_key"]):
+                        new_model, new_memory, new_key = parsed_model, parsed_mem, parsed_key
+                        stats["keys_updated"] += 1
+
+                if new_passed != old_passed or (new_model, new_memory, new_key) != (row["model"], row["memory"], row["phone_key"]):
+                    self.conn.execute(
+                        """
+                        UPDATE listings
+                        SET passed_filter = ?, model = ?, memory = ?, phone_key = ?
+                        WHERE ad_id = ?
+                        """,
+                        (new_passed, new_model, new_memory, new_key, row["ad_id"]),
+                    )
+
+        return stats
+
     def record_ai_result(
         self,
         ad_id: str,
@@ -697,7 +954,7 @@ class StorageManager:
         cursor = self.conn.execute(
             """
             SELECT ad_id, heading, current_price, location, url, description,
-                   memory, model, phone_key, is_deal, ai_evaluation
+                   image_urls, memory, model, phone_key, is_deal, ai_evaluation
             FROM listings
             WHERE is_deal = 1 AND notified_discord = 0 AND status = 'active'
             """
@@ -721,6 +978,7 @@ class StorageManager:
                 location=row["location"],
                 url=row["url"],
                 description=row["description"] or "",
+                image_urls=self._parse_image_urls(row["image_urls"]),
                 memory=row["memory"],
                 model_name=row["model"],
                 phone_key=row["phone_key"],

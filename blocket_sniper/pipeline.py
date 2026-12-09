@@ -15,6 +15,7 @@ from blocket_sniper.config import DEFAULT_CONFIG, Config
 from blocket_sniper.discord_notifier import DiscordNotifier
 from blocket_sniper.filters import DeterministicFilter
 from blocket_sniper.models import Listing
+from blocket_sniper.reports import sync_sold_reports
 from blocket_sniper.storage import StorageManager
 
 logger = logging.getLogger("BlocketSniper.Pipeline")
@@ -84,6 +85,7 @@ class SniperPipeline:
         if not raw_docs:
             logger.warning("No listings returned from Blocket search endpoint; skipping sold detection.")
             stats = self._get_market_stats()
+            self.sync_reports()
             return {
                 "fetched_count": 0,
                 "new_count": 0,
@@ -186,6 +188,7 @@ class SniperPipeline:
                 )
 
         stats = self._get_market_stats()
+        self.sync_reports()
 
         logger.info(
             "Market Baseline for %s: %d total tracked, %d active, %d sold, %d expired, sold median: %s SEK.",
@@ -325,12 +328,14 @@ class SniperPipeline:
                     ai_reason,
                 )
 
+                sold_comps = self._get_sold_comps(phone_key)
                 sent = self.discord_notifier.send_deal_notification(
                     listing=listing,
                     historical_median=historical_median,
                     discount_pct=discount_pct,
                     ai_reason=ai_reason,
                     deal_score=deal_score,
+                    sold_comps=sold_comps,
                 )
                 if sent:
                     self.storage.mark_discord_notified(listing.id)
@@ -354,7 +359,9 @@ class SniperPipeline:
 
         logger.info("Retrying Discord notifications for %d unnotified deal(s)...", len(unnotified))
         for deal in unnotified:
-            median = self._get_sold_median(deal.phone_key or deal.heading) or (deal.price or 0)
+            phone_key = deal.phone_key or deal.heading
+            median = self._get_sold_median(phone_key) or (deal.price or 0)
+            sold_comps = self._get_sold_comps(phone_key)
 
             discount_pct = 0.0
             if median > 0 and deal.price is not None:
@@ -366,10 +373,19 @@ class SniperPipeline:
                 discount_pct=discount_pct,
                 ai_reason=deal.ai_reason or "Verified deal (retry).",
                 deal_score=deal.deal_score,
+                sold_comps=sold_comps,
             )
             if sent:
                 self.storage.mark_discord_notified(deal.id)
                 logger.info("Retry succeeded for ad [%s].", deal.id)
+
+    def sync_reports(self) -> Dict[str, int]:
+        """Synchronize per-model HTML sold-baseline reports on disk."""
+        return sync_sold_reports(
+            storage=self.storage,
+            storage_config=self.config.storage,
+            min_price=self.config.filter.min_price,
+        )
 
     def _get_market_stats(self) -> Dict[str, Any]:
         """Retrieve market statistics using the configured rolling sold-price window."""
@@ -387,6 +403,17 @@ class SniperPipeline:
         return self.storage.get_historical_median_price(
             phone_key=phone_key,
             fallback_model=None,
+            min_price=self.config.filter.min_price,
+            min_samples=self.config.storage.min_sold_samples,
+            window_days=self.config.storage.median_window_days,
+            max_samples=self.config.storage.median_max_samples,
+            fallback_days=self.config.storage.median_fallback_days,
+        )
+
+    def _get_sold_comps(self, phone_key: str) -> List[Dict[str, Any]]:
+        """Retrieve the exact rolling sold listings contributing to `phone_key`'s median."""
+        return self.storage.get_sold_baseline_listings(
+            phone_key=phone_key,
             min_price=self.config.filter.min_price,
             min_samples=self.config.storage.min_sold_samples,
             window_days=self.config.storage.median_window_days,

@@ -3,9 +3,9 @@ Data models for Blocket Sniper.
 Provides strongly typed structures for marketplace listings and metadata extraction.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 
 @dataclass
@@ -18,6 +18,7 @@ class Listing:
     location: Optional[str] = None
     url: str = ""
     description: str = ""
+    image_urls: List[str] = field(default_factory=list)
     memory: Optional[str] = None
     model_name: Optional[str] = None
     phone_key: Optional[str] = None
@@ -33,7 +34,22 @@ class Listing:
     notified_discord: bool = False
 
     @staticmethod
+    def _parse_storage_size(raw: Optional[str]) -> str:
+        """Extract a normalized storage size (e.g. '128GB', '1TB'), ignoring non-capacity labels."""
+        if not raw:
+            return ""
+        text = str(raw).strip().lower()
+        gb_match = re.search(r"\b(32|64|128|256|512)\s*(?:gb|g)\b", text, re.IGNORECASE)
+        if gb_match:
+            return f"{gb_match.group(1)}GB"
+        tb_match = re.search(r"\b([12])\s*tb\b", text, re.IGNORECASE)
+        if tb_match:
+            return f"{tb_match.group(1)}TB"
+        return ""
+
+    @classmethod
     def extract_model_and_memory(
+        cls,
         heading: str,
         memory_doc: Optional[str] = None,
         model_hint: Optional[str] = None,
@@ -44,18 +60,8 @@ class Listing:
         """
         clean = heading.lower()
 
-        # 1. Determine storage size
-        storage = ""
-        if memory_doc:
-            storage = str(memory_doc).replace(" ", "").upper()
-        if not storage:
-            storage_match = re.search(r"\b(64|128|256|512)\s*(?:gb|g)\b", clean, re.IGNORECASE)
-            if storage_match:
-                storage = f"{storage_match.group(1)}GB"
-            elif re.search(r"\b1\s*tb\b", clean, re.IGNORECASE):
-                storage = "1TB"
-            elif re.search(r"\b2\s*tb\b", clean, re.IGNORECASE):
-                storage = "2TB"
+        # 1. Determine storage size (explicit heading storage takes priority over API metadata)
+        storage = cls._parse_storage_size(clean) or cls._parse_storage_size(memory_doc)
 
         # 2. Determine normalized model
         # Check specific variants first (Pro Max, Pro, Plus, Mini, Air)
@@ -136,12 +142,22 @@ class Listing:
             heading, memory_doc=memory_doc, model_hint=model_hint
         )
 
+        raw_images = doc.get("image_urls")
+        image_urls: List[str] = []
+        if isinstance(raw_images, list):
+            image_urls = [str(u).strip() for u in raw_images if u]
+        if not image_urls and isinstance(doc.get("image"), dict):
+            primary_url = doc["image"].get("url")
+            if primary_url:
+                image_urls = [str(primary_url).strip()]
+
         return cls(
             id=ad_id,
             heading=heading,
             price=price,
             location=location,
             url=url,
+            image_urls=image_urls,
             memory=storage,
             model_name=model,
             phone_key=phone_key,
@@ -156,6 +172,7 @@ class Listing:
             "location": self.location,
             "url": self.url,
             "description": self.description,
+            "image_urls": list(self.image_urls),
             "memory": self.memory,
             "model_name": self.model_name,
             "phone_key": self.phone_key,

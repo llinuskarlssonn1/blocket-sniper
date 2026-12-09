@@ -79,6 +79,17 @@ class TestListingModel(unittest.TestCase):
         m, s, key = Listing.extract_model_and_memory("Säljer Iphone 17PRO MAX", memory_doc="256 GB")
         self.assertEqual((m, s, key), ("iPhone 17 Pro Max", "256GB", "iPhone 17 Pro Max 256GB"))
 
+        # Explicit heading storage overrides mismatched Blocket memory_doc metadata
+        m, s, key = Listing.extract_model_and_memory("Apple iPhone 16 Pro 256 GB", memory_doc="128 GB")
+        self.assertEqual((m, s, key), ("iPhone 16 Pro", "256GB", "iPhone 16 Pro 256GB"))
+
+        # Non-capacity Blocket labels like 'Övriga internaminneskapaciteter' are ignored
+        m, s, key = Listing.extract_model_and_memory(
+            "Apple iPhone 12 Pro Max mobiltelefon svart",
+            memory_doc="Övriga internaminneskapaciteter",
+        )
+        self.assertEqual((m, s, key), ("iPhone 12 Pro Max", "", "iPhone 12 Pro Max"))
+
     def test_set_iphone_17_model_config(self):
         cfg = Config()
         cfg.set_iphone_model("iPhone 17")
@@ -177,6 +188,45 @@ class TestDeterministicFilter(unittest.TestCase):
         self.assertFalse(filter_instance.check_detail(l1))
         self.assertFalse(filter_instance.check_detail(l2))
         self.assertFalse(filter_instance.check_detail(l3))
+
+    def test_negation_word_boundary_and_title_only_exclusions(self):
+        filter_instance = DeterministicFilter()
+
+        # Accessories/boxes in descriptions should NOT reject valid phones, nor should negations or 'olåst'
+        valid_descriptions = [
+            "Svart Apple iPhone 15 128 GB med 88% batterihälsa. Har haft skärmskydd och fodral på sedan ny.",
+            "Kartong och laddare följer med. Utloggad från iCloud och olåst.",
+            "Väldigt fräsch, inga skador eller repor, batterihälsa 92%. Ingår kartong och skal.",
+            "Som ny utan repor eller skav. Fodral medföljer.",
+        ]
+        for desc in valid_descriptions:
+            self.assertTrue(
+                filter_instance.check_detail(Listing(id="1", heading="iPhone 15 128GB", price=4000, description=desc)),
+                f"Expected clean description to pass: {desc}",
+            )
+
+        # Included accessories in heading pass; standalone accessory/box headings fail
+        self.assertTrue(
+            filter_instance.check_summary(Listing(id="2", heading="iPhone 15 128GB med skal och kartong", price=4000))
+        )
+        self.assertFalse(
+            filter_instance.check_summary(Listing(id="3", heading="iPhone 15 Pro Skal", price=2000))
+        )
+        self.assertFalse(
+            filter_instance.check_summary(Listing(id="4", heading="Endast kartong iPhone 15", price=2000))
+        )
+
+        # Un-negated defects in second clause after a negated first clause still fail
+        self.assertFalse(
+            filter_instance.check_detail(
+                Listing(id="5", heading="iPhone 15", price=3000, description="Inga repor, men liten spricka på skärmen.")
+            )
+        )
+        self.assertFalse(
+            filter_instance.check_detail(
+                Listing(id="6", heading="iPhone 15", price=3000, description="Telefonen är operatörslåst till Telia.")
+            )
+        )
 
 
 class TestStorageManager(unittest.TestCase):
@@ -478,6 +528,7 @@ class TestStorageManager(unittest.TestCase):
         try:
             cols = {r["name"] for r in migrated.conn.execute("PRAGMA table_info(listings)").fetchall()}
             self.assertIn("missed_cycles", cols)
+            self.assertIn("image_urls", cols)
             journal_mode = migrated.conn.execute("PRAGMA journal_mode").fetchone()[0]
             self.assertEqual(journal_mode.lower(), "wal")
         finally:
@@ -549,10 +600,68 @@ class TestDiscordNotifier(unittest.TestCase):
             payload = mock_post.call_args[1]["json"]
             self.assertIn("embeds", payload)
             embed = payload["embeds"][0]
-            self.assertIn("3 200 SEK", embed["description"])
-            self.assertIn("4 500 SEK", embed["description"])
-            self.assertIn("28.9%", embed["description"])
+            fields_by_name = {f["name"]: f["value"] for f in embed["fields"]}
+            self.assertEqual(fields_by_name["Asking Price"], "3 200 SEK")
+            self.assertEqual(fields_by_name["Sold Median"], "4 500 SEK")
+            self.assertIn("28.9%", fields_by_name["Discount"])
+            self.assertNotIn("Asking Price:", embed["description"])
             self.assertEqual(embed["url"], listing.url)
+
+    def test_send_deal_notification_includes_comps_description_and_image(self):
+        config = DiscordConfig(webhook_url="https://discord.com/api/webhooks/dummy/123", timeout=5.0)
+        notifier = DiscordNotifier(config)
+
+        listing = Listing(
+            id="999",
+            heading="iPhone 16 Pro 128GB",
+            price=6400,
+            location="Göteborg",
+            url="https://www.blocket.se/recommerce/forsale/item/999",
+            description="Fint skick, batterihälsa 94%, kvitto och kartong finns.",
+            image_urls=["https://images.blocketcdn.se/item/999/photo1.jpg"],
+            phone_key="iPhone 16 Pro 128GB",
+        )
+        comps = [
+            {
+                "id": "801",
+                "heading": "iPhone 16 Pro 128GB nyskick",
+                "price": 8200,
+                "location": "Göteborg",
+                "sold_at": "2026-12-08 18:00:00",
+                "url": "https://www.blocket.se/recommerce/forsale/item/801",
+            },
+            {
+                "id": "802",
+                "heading": "Apple iPhone 16 Pro 128GB",
+                "price": 8600,
+                "location": "Halmstad",
+                "sold_at": "2026-12-07 12:00:00",
+                "url": "https://www.blocket.se/recommerce/forsale/item/802",
+            },
+        ]
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 204
+
+        with patch("requests.post", return_value=mock_resp) as mock_post:
+            sent = notifier.send_deal_notification(
+                listing=listing,
+                historical_median=8400.0,
+                discount_pct=23.8,
+                ai_reason="Genuine discount with 94% battery and receipt.",
+                deal_score=9,
+                sold_comps=comps,
+            )
+            self.assertTrue(sent)
+            embed = mock_post.call_args[1]["json"]["embeds"][0]
+            self.assertIn("batterihälsa 94%", embed["description"])
+            self.assertEqual(embed["image"]["url"], "https://images.blocketcdn.se/item/999/photo1.jpg")
+            fields_by_name = {f["name"]: f["value"] for f in embed["fields"]}
+            self.assertEqual(fields_by_name["Sold Median"], "8 400 SEK (n=2)")
+            self.assertIn("Sold Price Range", fields_by_name)
+            comps_field = next(f for f in embed["fields"] if f["name"].startswith("Recent Sold Comps"))
+            self.assertIn("8 200 SEK", comps_field["value"])
+            self.assertIn("8 600 SEK", comps_field["value"])
 
     def test_send_deal_notification_timeout_handled_gracefully(self):
         config = DiscordConfig(webhook_url="https://discord.com/api/webhooks/dummy/123", timeout=5.0)
@@ -675,7 +784,12 @@ class TestPipelineModes(unittest.TestCase):
         self.test_dir = tempfile.mkdtemp()
         self.db_path = os.path.join(self.test_dir, "pipeline_test.db")
         self.config = Config(
-            storage=StorageConfig(db_path=self.db_path, ttl_days=30, min_sold_samples=5),
+            storage=StorageConfig(
+                db_path=self.db_path,
+                ttl_days=30,
+                min_sold_samples=5,
+                reports_dir=os.path.join(self.test_dir, "reports"),
+            ),
             ai=AIConfig(api_key="", min_discount_pct=15.0),
             discord=DiscordConfig(webhook_url="https://discord.com/api/webhooks/dummy/123"),
         )
@@ -863,6 +977,229 @@ class TestLocationFilter(unittest.TestCase):
             mock_sleep.assert_not_called()
 
         ingestor.close()
+
+
+class TestSoldCompsInspection(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.test_dir, "sold_comps.db")
+        self.reports_dir = os.path.join(self.test_dir, "reports")
+        self.config = Config(
+            storage=StorageConfig(
+                db_path=self.db_path,
+                ttl_days=30,
+                min_sold_samples=2,
+                reports_dir=self.reports_dir,
+            )
+        )
+        self.pipeline = SniperPipeline(self.config)
+
+    def tearDown(self):
+        self.pipeline.shutdown()
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_from_api_doc_extracts_image_urls_and_storage_returns_exact_comps(self):
+        doc1 = {
+            "id": "501",
+            "heading": "iPhone 16 Pro 128GB",
+            "price": {"amount": 8500},
+            "location": "Göteborg",
+            "memory_size": "128 GB",
+            "image_urls": [
+                "https://images.blocketcdn.se/item/501/a.jpg",
+                "https://images.blocketcdn.se/item/501/b.jpg",
+            ],
+        }
+        doc2 = {
+            "id": "502",
+            "heading": "iPhone 16 Pro 128GB",
+            "price": {"amount": 8900},
+            "location": "Halmstad",
+            "image": {"url": "https://images.blocketcdn.se/item/502/main.jpg"},
+        }
+        doc_other = {
+            "id": "503",
+            "heading": "iPhone 16 Pro 256GB",
+            "price": {"amount": 9900},
+            "location": "Göteborg",
+        }
+        doc_junk = {
+            "id": "504",
+            "heading": "iPhone 16 Pro 128GB trasig",
+            "price": {"amount": 3500},
+            "location": "Göteborg",
+        }
+        keeper = Listing(id="keep16", heading="iPhone 16 Pro 128GB", price=9100, model_name="iPhone 16 Pro", phone_key="iPhone 16 Pro 128GB")
+
+        parsed = [
+            Listing.from_api_doc(doc1),
+            Listing.from_api_doc(doc2),
+            Listing.from_api_doc(doc_other),
+            Listing.from_api_doc(doc_junk),
+            keeper,
+        ]
+        self.pipeline.storage.sync_active_listings(parsed)
+        self.pipeline.storage.update_ad_details("501", "Nyskick, 98% batteri, kvitto.", True)
+        self.pipeline.storage.update_ad_details("502", "Fint skick, kartong medföljer.", True)
+        self.pipeline.storage.mark_disappeared_as_sold({"keep16"}, min_fetch_ratio=0.0)
+        self.pipeline.storage.mark_disappeared_as_sold({"keep16"}, min_fetch_ratio=0.0)
+
+        comps = self.pipeline.storage.get_sold_baseline_listings("iPhone 16 Pro 128GB", min_samples=2)
+        self.assertEqual(len(comps), 2)
+        self.assertEqual({c["id"] for c in comps}, {"501", "502"})
+        by_id = {c["id"]: c for c in comps}
+        self.assertEqual(by_id["501"]["description"], "Nyskick, 98% batteri, kvitto.")
+        self.assertEqual(
+            by_id["501"]["image_urls"],
+            ["https://images.blocketcdn.se/item/501/a.jpg", "https://images.blocketcdn.se/item/501/b.jpg"],
+        )
+        self.assertEqual(by_id["502"]["image_urls"], ["https://images.blocketcdn.se/item/502/main.jpg"])
+
+        # Summary across iPhone 16 separates 128GB and 256GB variants
+        variants = self.pipeline.storage.get_sold_variants_summary("iPhone 16", min_samples=2)
+        self.assertEqual([v["phone_key"] for v in variants], ["iPhone 16 Pro 128GB", "iPhone 16 Pro 256GB"])
+        self.assertTrue(variants[0]["ready"])
+        self.assertFalse(variants[1]["ready"])
+
+        # CLI HTML export renders descriptions and photos safely
+        out_html = os.path.join(self.test_dir, "comps.html")
+        cli_main.render_sold_comps_html(
+            "iPhone 16 Pro 128GB",
+            comps,
+            8700.0,
+            cli_main.Path(out_html),
+        )
+        with open(out_html, "r", encoding="utf-8") as fh:
+            html_text = fh.read()
+        self.assertIn("Nyskick, 98% batteri, kvitto.", html_text)
+        self.assertIn("https://images.blocketcdn.se/item/501/a.jpg", html_text)
+        self.assertIn("8 700 SEK", html_text)
+
+    def test_refilter_listings_recovers_false_negatives_and_fixes_keys(self):
+        ad_ok = Listing(
+            id="601",
+            heading="Apple iPhone 15 128 GB",
+            price=3700,
+            model_name="iPhone 15",
+            memory="128GB",
+            phone_key="iPhone 15 128GB",
+            description="88% batterihälsa. Haft skärmskydd och fodral sedan ny. Inga repor.",
+            passed_filter=False,
+        )
+        ad_bad = Listing(
+            id="602",
+            heading="Apple iPhone 13 Pro Max 256 GB",
+            price=4000,
+            model_name="iPhone 13 Pro Max",
+            memory="256GB",
+            phone_key="iPhone 13 Pro Max 256GB",
+            description="Batteri är 76%",
+            passed_filter=False,
+        )
+        ad_mismatch = Listing(
+            id="603",
+            heading="Apple iPhone 16 Pro 256 GB",
+            price=6700,
+            model_name="iPhone 16 Pro",
+            memory="128GB",
+            phone_key="iPhone 16 Pro 128GB",
+            description="Som ny utan repor.",
+            passed_filter=False,
+        )
+        self.pipeline.storage.sync_active_listings([ad_ok, ad_bad, ad_mismatch])
+        stats = self.pipeline.storage.refilter_listings(self.pipeline.filter)
+        self.assertEqual(stats["newly_passed"], 2)
+        self.assertEqual(stats["keys_updated"], 1)
+
+        row_601 = self.pipeline.storage.conn.execute("SELECT passed_filter FROM listings WHERE ad_id='601'").fetchone()
+        row_602 = self.pipeline.storage.conn.execute("SELECT passed_filter FROM listings WHERE ad_id='602'").fetchone()
+        row_603 = self.pipeline.storage.conn.execute("SELECT passed_filter, memory, phone_key FROM listings WHERE ad_id='603'").fetchone()
+        self.assertEqual(row_601["passed_filter"], 1)
+        self.assertEqual(row_602["passed_filter"], 0)
+        self.assertEqual(row_603["passed_filter"], 1)
+        self.assertEqual(row_603["memory"], "256GB")
+        self.assertEqual(row_603["phone_key"], "iPhone 16 Pro 256GB")
+
+    def test_auto_sync_reports_adds_updates_and_removes_stale_ads(self):
+        # Seed 2 models (iPhone 16 Pro 256GB and iPhone 13 128GB)
+        s16 = Listing(
+            id="701",
+            heading="iPhone 16 Pro 256GB",
+            price=7200,
+            model_name="iPhone 16 Pro",
+            phone_key="iPhone 16 Pro 256GB",
+            description="Fint skick",
+            image_urls=["https://images.blocketcdn.se/701.jpg"],
+            passed_filter=True,
+        )
+        s13 = Listing(
+            id="702",
+            heading="iPhone 13 128GB",
+            price=3200,
+            model_name="iPhone 13",
+            phone_key="iPhone 13 128GB",
+            description="Bra skick",
+            passed_filter=True,
+        )
+        keeper = Listing(
+            id="keep7",
+            heading="iPhone 16 Pro 256GB",
+            price=7500,
+            model_name="iPhone 16 Pro",
+            phone_key="iPhone 16 Pro 256GB",
+        )
+        self.pipeline.storage.sync_active_listings([s16, s13, keeper])
+        self.pipeline.storage.mark_disappeared_as_sold({"keep7"}, min_fetch_ratio=0.0)
+        self.pipeline.storage.mark_disappeared_as_sold({"keep7"}, min_fetch_ratio=0.0)
+
+        # Create a stale stray HTML file to verify automatic cleanup
+        stale_file = os.path.join(self.reports_dir, "iPhone 12", "stale.html")
+        os.makedirs(os.path.dirname(stale_file), exist_ok=True)
+        with open(stale_file, "w", encoding="utf-8") as fh:
+            fh.write("stale")
+
+        res1 = self.pipeline.sync_reports()
+        self.assertEqual(res1["variants"], 2)
+        self.assertEqual(res1["removed"], 1)
+        self.assertFalse(os.path.exists(stale_file))
+        self.assertFalse(os.path.exists(os.path.join(self.reports_dir, "iPhone 12")))
+
+        p16 = os.path.join(self.reports_dir, "iPhone 16", "iPhone 16 Pro", "iPhone 16 Pro 256GB.html")
+        p13 = os.path.join(self.reports_dir, "iPhone 13", "iPhone 13", "iPhone 13 128GB.html")
+        p_index = os.path.join(self.reports_dir, "index.html")
+        self.assertTrue(os.path.exists(p16))
+        self.assertTrue(os.path.exists(p13))
+        self.assertTrue(os.path.exists(p_index))
+        with open(p16, "r", encoding="utf-8") as fh:
+            text16 = fh.read()
+        self.assertIn("[701]", text16)
+        self.assertIn("https://images.blocketcdn.se/701.jpg", text16)
+        self.assertIn("../../index.html", text16)
+        with open(p_index, "r", encoding="utf-8") as fh:
+            index_text = fh.read()
+        self.assertIn("iPhone 16 Pro 256GB", index_text)
+        self.assertIn("iPhone 13 128GB", index_text)
+        self.assertIn("[701]", index_text)
+
+        # No-op sync should not rewrite unchanged files
+        res_noop = self.pipeline.sync_reports()
+        self.assertEqual(res_noop["written"], 0)
+        self.assertEqual(res_noop["removed"], 0)
+
+        # When 702 ages past fallback_days (120d), it is removed and empty iPhone 13 folders are pruned
+        with self.pipeline.storage.conn:
+            self.pipeline.storage.conn.execute(
+                "UPDATE listings SET sold_or_expired_at = datetime('now', '-150 days') WHERE ad_id = '702'"
+            )
+        res2 = self.pipeline.sync_reports()
+        self.assertEqual(res2["variants"], 1)
+        self.assertEqual(res2["removed"], 1)
+        self.assertFalse(os.path.exists(p13))
+        self.assertFalse(os.path.exists(os.path.join(self.reports_dir, "iPhone 13")))
+        self.assertTrue(os.path.exists(p16))
+        with open(p_index, "r", encoding="utf-8") as fh:
+            index_after = fh.read()
+        self.assertNotIn("[702]", index_after)
 
 
 if __name__ == "__main__":

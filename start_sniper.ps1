@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Startar Blocket Sniper (1x gather över alla modeller -> oändlig find-deals-loop).
     Håller Windows vaken medan skriptet körs och återställer viloläget vid avslut.
@@ -53,9 +53,48 @@ $models = @(
     "iPhone SE"
 )
 
+$reportsDir = Join-Path $PSScriptRoot "reports"
+if (-not (Test-Path $reportsDir)) {
+    New-Item -ItemType Directory -Path $reportsDir | Out-Null
+}
+$httpProc = $null
+
 try {
     [SleepGuard]::PreventSleep() | Out-Null
     Write-Host "[Viloläge] Windows hålls vaket medan skriptet körs." -ForegroundColor DarkGray
+
+    # Starta Tailscale-bunden HTTP-server för reports/ om Tailscale är aktivt
+    $tailscaleIp = $null
+    $tailscaleExe = $null
+    $tsCmd = Get-Command "tailscale" -ErrorAction SilentlyContinue
+    if ($tsCmd) {
+        $tailscaleExe = $tsCmd.Source
+    } elseif (Test-Path "$env:ProgramFiles\Tailscale\tailscale.exe") {
+        $tailscaleExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+    }
+
+    if ($tailscaleExe) {
+        $tailscaleIp = ((& $tailscaleExe ip -4 2>$null) | Select-Object -First 1)
+    }
+    if (-not $tailscaleIp -or ($tailscaleIp.Trim() -notmatch '^\d{1,3}(\.\d{1,3}){3}$')) {
+        $tailscaleIp = (Get-NetIPAddress -InterfaceAlias "*Tailscale*" -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty IPAddress)
+    }
+
+    if ($tailscaleIp -and ($tailscaleIp.Trim() -match '^\d{1,3}(\.\d{1,3}){3}$')) {
+        $tailscaleIp = $tailscaleIp.Trim()
+        $httpProc = Start-Process -FilePath $pythonExe `
+            -ArgumentList "-m", "http.server", "8000", "--bind", $tailscaleIp, "--directory", $reportsDir `
+            -PassThru -WindowStyle Hidden
+        Start-Sleep -Milliseconds 300
+        if (-not $httpProc.HasExited) {
+            Write-Host "[Reports]  Webbserver igång: http://${tailscaleIp}:8000/" -ForegroundColor Cyan
+        } else {
+            $httpProc = $null
+            Write-Host "[Reports]  Kunde inte binda port 8000 på $tailscaleIp (kanske redan igång?)." -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host "[Reports]  Tailscale IP hittades inte - fortsätter utan fjärr-HTTP-server." -ForegroundColor DarkGray
+    }
 
     # ------------------------------------------------------------------
     # FAS 1: En full gather-runda för att synka databasen vid uppstart
@@ -104,6 +143,10 @@ try {
     }
 }
 finally {
+    if ($httpProc -and -not $httpProc.HasExited) {
+        Stop-Process -Id $httpProc.Id -Force -ErrorAction SilentlyContinue
+        Write-Host "`n[Reports]  Webbserver stoppad." -ForegroundColor DarkGray
+    }
     [SleepGuard]::AllowSleep() | Out-Null
-    Write-Host "`n[Viloläge] Återställt till normalt. Avslutat." -ForegroundColor DarkGray
+    Write-Host "[Viloläge] Återställt till normalt. Avslutat." -ForegroundColor DarkGray
 }

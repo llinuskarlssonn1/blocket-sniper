@@ -21,6 +21,14 @@ class DeterministicFilter:
     """
 
     CRITICAL_EXCLUSIONS: Set[str] = DEFAULT_CONFIG.filter.critical_exclusions
+    TITLE_ONLY_EXCLUSIONS: Set[str] = DEFAULT_CONFIG.filter.title_only_exclusions
+
+    _NEGATION_REGEX = re.compile(
+        r"\b(?:inga|inget|ingen|utan|ej|inte|aldrig|noll|"
+        r"fri(?:a|tt)?\s+från|utloggad\s+(?:från|ur)|avaktiverat|borttaget)\b"
+    )
+    _HEADING_INCLUDE_REGEX = re.compile(r"\b(?:med|inkl\.?|inklusive)\b")
+    _HEADING_ONLY_REGEX = re.compile(r"\b(?:endast|bara|tom|tomt)\b")
 
     # Matches battery health reports strictly below 80% (e.g. 'batteri 78%', 'batterihälsa: 75%')
     BATTERY_SUB_80_REGEX = re.compile(
@@ -32,7 +40,35 @@ class DeterministicFilter:
         cfg = config or DEFAULT_CONFIG.filter
         self.min_price = cfg.min_price
         self.exclusions = cfg.critical_exclusions
+        self.title_exclusions = cfg.title_only_exclusions
         self.battery_regex = re.compile(cfg.battery_sub_80_pattern, re.IGNORECASE)
+
+    @classmethod
+    def _contains_unnegated_term(cls, clean_text: str, term: str) -> bool:
+        """Match `term` on word boundaries unless negated in the local clause."""
+        pattern = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)")
+        for match in pattern.finditer(clean_text):
+            window = clean_text[max(0, match.start() - 48) : match.start()]
+            local_clause = re.split(r"[.!?\n;,]|\b(?:men|dock)\b", window)[-1]
+            if cls._NEGATION_REGEX.search(local_clause):
+                continue
+            return True
+        return False
+
+    @classmethod
+    def _is_standalone_title_exclusion(cls, clean_heading: str, term: str) -> bool:
+        """
+        Match accessory/box keywords in headings unless clearly listed as
+        included extras (e.g. 'iPhone 15 med skal och kartong').
+        """
+        pattern = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)")
+        for match in pattern.finditer(clean_heading):
+            window = clean_heading[max(0, match.start() - 48) : match.start()]
+            local_clause = re.split(r"[.!?\n;,|+/\-]", window)[-1]
+            if not cls._HEADING_ONLY_REGEX.search(local_clause) and cls._HEADING_INCLUDE_REGEX.search(local_clause):
+                continue
+            return True
+        return False
 
     @classmethod
     def passes_summary_check(
@@ -55,6 +91,7 @@ class DeterministicFilter:
         price: Optional[int],
         min_price: int = 1500,
         exclusions: Optional[Set[str]] = None,
+        title_exclusions: Optional[Set[str]] = None,
     ) -> Tuple[bool, str]:
         """Evaluate title and price, returning pass/fail and rejection reason."""
         if not heading:
@@ -68,8 +105,15 @@ class DeterministicFilter:
 
         active_exclusions = exclusions if exclusions is not None else cls.CRITICAL_EXCLUSIONS
         for term in active_exclusions:
-            if term in clean_heading:
+            if cls._contains_unnegated_term(clean_heading, term):
                 return False, f"Exclusion keyword '{term}' found in heading"
+
+        active_title_exclusions = (
+            title_exclusions if title_exclusions is not None else cls.TITLE_ONLY_EXCLUSIONS
+        )
+        for term in active_title_exclusions:
+            if cls._is_standalone_title_exclusion(clean_heading, term):
+                return False, f"Accessory/box keyword '{term}' found in heading"
 
         return True, "Passed summary check"
 
@@ -97,7 +141,7 @@ class DeterministicFilter:
 
         active_exclusions = exclusions if exclusions is not None else cls.CRITICAL_EXCLUSIONS
         for term in active_exclusions:
-            if term in clean_desc:
+            if cls._contains_unnegated_term(clean_desc, term):
                 return False, f"Exclusion keyword '{term}' found in description"
 
         active_regex = battery_regex if battery_regex is not None else cls.BATTERY_SUB_80_REGEX
@@ -114,6 +158,7 @@ class DeterministicFilter:
             listing.price,
             min_price=self.min_price,
             exclusions=self.exclusions,
+            title_exclusions=self.title_exclusions,
         )
 
     def evaluate_detail_listing(self, listing: Listing) -> Tuple[bool, str]:

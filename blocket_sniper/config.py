@@ -42,6 +42,8 @@ class StorageConfig:
     median_max_samples: int = 25
     # Extended window (days) used only when primary window has fewer than min_sold_samples.
     median_fallback_days: int = 120
+    # Directory where per-model sold-baseline HTML reports are automatically synced (None disables).
+    reports_dir: Optional[str] = "reports"
 
 
 @dataclass
@@ -50,7 +52,7 @@ class FilterConfig:
     # Exclude accessories, phone cases, and junk pricing below this amount (SEK)
     min_price: int = 1500
 
-    # Keywords in heading or description that immediately disqualify an ad
+    # Defect/lockout keywords disqualified in both headings and descriptions
     critical_exclusions: Set[str] = field(
         default_factory=lambda: {
             "trasig",
@@ -62,17 +64,24 @@ class FilterConfig:
             "glapp",
             "icloud",
             "låst",
+            "operatörslåst",
             "reservdelar",
-            "kartong",
-            "endast låda",
-            "skal",
-            "fodral",
             "sönder",
             "fungerar ej",
             "startar ej",
             "touch ur funktion",
             "fuktskadad",
             "bortskänkes",
+        }
+    )
+
+    # Accessory/box-only keywords checked in headings only (not in descriptions)
+    title_only_exclusions: Set[str] = field(
+        default_factory=lambda: {
+            "skal",
+            "fodral",
+            "kartong",
+            "endast låda",
         }
     )
 
